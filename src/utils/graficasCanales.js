@@ -142,6 +142,33 @@ export function picosDeSerie(serie, frecuenciaHz) {
 /** Segundos de señal que se grafican y analizan por canal */
 export const SEGUNDOS_VENTANA_GRAFICA = 6
 
+// ───────────────────────── Calibración al apoyar el dedo ─────────────────────────
+// La onda se dibuja desde el primer instante, pero el pulso necesita que el nivel de luz se estabilice
+// (la placa espera de 3 a 8 s) y unos segundos de latidos para calcularse. Mientras tanto se muestra
+// «Calibrando pulso…» con un porcentaje estimado; nunca llega a 100 % hasta que hay pulso de verdad.
+export const SEGUNDOS_CALIBRACION = 10
+const PORCENTAJE_MAXIMO_ESTIMADO = 95
+
+/**
+ * Siguiente instante de inicio de la calibración de un canal.
+ * @param {number|null} desde inicio actual (ms) o null
+ * @param {{calidad:string|null, bpm:number|null, hayMuestras:boolean}} canal
+ * @param {number} ahora ms
+ * @returns {number|null} null = no está calibrando (sin dedo, sin señal o ya hay pulso)
+ */
+export function inicioCalibracion(desde, { calidad, bpm, hayMuestras }, ahora) {
+  if (calidad === 'sin_dedo' || !hayMuestras) return null
+  if (typeof bpm === 'number' && bpm > 0) return null
+  return desde ?? ahora
+}
+
+/** Porcentaje (0-95) estimado de la calibración; null si no está calibrando */
+export function progresoCalibracion(desde, ahora, segundos = SEGUNDOS_CALIBRACION) {
+  if (desde === null || desde === undefined) return null
+  const p = Math.round(((ahora - desde) / (segundos * 1000)) * 100)
+  return Math.max(0, Math.min(PORCENTAJE_MAXIMO_ESTIMADO, p))
+}
+
 /**
  * Agrega las muestras nuevas al final de la ventana y conserva solo las últimas `max`.
  * Cada paquete del ESP32 trae pocas muestras (~0,5 s): para ver latidos y calcular HRV hay que acumularlas.

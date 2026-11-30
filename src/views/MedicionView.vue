@@ -1974,7 +1974,7 @@ onMounted(async () => {
     if (activo && !activo.incompleta && !pacienteActivo.value) pacienteActivo.value = activo
   }).catch(() => { /* la tarjeta de la ficha muestra el motivo si no se pudo leer */ })
 
-  iniciarSondeoWiFi(1000)
+  iniciarSondeoWiFi()
   if (miCanalAsignado.value) {
     seleccionarCanal(miCanalAsignado.value)
   }

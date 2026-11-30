@@ -277,7 +277,8 @@ volatile uint16_t ultimoRojoGlobal = 0;
 // Búfer de muestras PPG para el osciloscopio en tiempo real (50 muestras/segundo)
 const int SAMPLES_PER_BLOCK = 200;      // capacidad: 4 s de señal a 50 muestras/s
 const int MAX_MUESTRAS_PAQUETE = 100;   // la API en producción corta cada arreglo a 100: se envían como máximo 100 por paquete
-const int MUESTRAS_RELLENO = 50;        // sin señal suficiente se envía 1 s de relleno plano
+const unsigned long INTERVALO_ENVIO_MS = 200;  // 5 paquetes/s: la app recibe la señal con ≈0,2 s de retraso (antes 1 s)
+const int MUESTRAS_RELLENO = 10;        // sin señal suficiente se envía un intervalo (0,2 s) de relleno plano
 const int FRECUENCIA_MUESTREO_HZ = 50;  // muestras por segundo que se envían (promedio de cada 2 lecturas de 100 Hz)
 uint16_t bufferIR[SAMPLES_PER_BLOCK];
 uint16_t bufferRojo[SAMPLES_PER_BLOCK];
@@ -600,7 +601,10 @@ void acumularSpo2(float ir, float rojo, float acIr, float acRo, float d2Ir, floa
 
 void procesar(uint16_t ir, uint16_t rojo) {
   bool sinDedo = ir < UMBRAL_DEDO;
-  bool midiendo = false;
+  // Onda que se grafica: existe desde que se apoya el dedo (también durante el calentamiento), aunque
+  // el pulso y la SpO2 sigan en 0 hasta que el nivel se estabilice. Así la gráfica responde al instante.
+  bool conOnda = false;
+  float onda = 0;
 
   nMuestra++;
   ultimoIRGlobal = ir;
@@ -684,6 +688,9 @@ void procesar(uint16_t ir, uint16_t rojo) {
       ventanaTot = 0;
       buscando = false;
       limpiarLatidos();
+      // Mientras el filtro no corre se grafica el IR sin su nivel lento (EMA ≈0,2 s), invertido como la PPG filtrada
+      onda = emaIr - ir;
+      conOnda = true;
     } else {
       // Pasa-banda 0,5-5 Hz sobre el IR invertido (la sístole, el IR baja, queda HACIA ARRIBA) y, con la misma
       // estructura, sobre el rojo (solo para la SpO2)
@@ -692,6 +699,8 @@ void procesar(uint16_t ir, uint16_t rojo) {
       nivelAbs += 0.01f * (fabsf(filtrado) - nivelAbs);
       ventana[ventanaTot % VENTANA] = filtrado;
       ventanaTot++;
+      onda = filtrado;
+      conOnda = true;
 
       if (!dedoEstable) {
         // Calentamiento: el filtro corre (se asienta) pero no hay latidos ni SpO2 (pulso = 0 y SpO2 = 0)
@@ -699,15 +708,6 @@ void procesar(uint16_t ir, uint16_t rojo) {
         ultValidoIdx = nMuestra;
         ultPicoIdx = nMuestra;
       } else {
-        midiendo = true;
-
-        // Envolvente lenta para la ganancia de la onda enviada (no interviene en el pulso): sube con rapidez moderada,
-        // baja muy despacio (≈10 s) y un artefacto brusco no la dispara (se limita a 3 × la cresta típica).
-        float a = fabsf(filtrado);
-        if (ampMedia > 0 && a > 3.0f * ampMedia) a = 3.0f * ampMedia;
-        if (a > amplitud) amplitud += 0.02f * (a - amplitud);
-        else amplitud *= 0.999f;
-        if (amplitud < 25) amplitud = 25;
 
         // Sin latido válido durante 3 s: «sin lectura» (0), no se conserva el valor viejo
         if ((uint32_t)(nMuestra - ultValidoIdx) * MUESTRA_MS > SIN_LATIDO_MS && (rrN > 0 || bpmActual > 0)) {
@@ -746,13 +746,24 @@ void procesar(uint16_t ir, uint16_t rojo) {
     }
     irPrev2 = irPrev1; irPrev1 = ir;
     roPrev2 = roPrev1; roPrev1 = rojo;
+
+    if (conOnda) {
+      // Envolvente lenta para la ganancia de la onda enviada (no interviene en el pulso): sube con rapidez moderada,
+      // baja muy despacio (≈10 s) y un artefacto brusco no la dispara (se limita a 3 × la cresta típica).
+      // Corre también en el calentamiento (subiendo más rápido) para que la onda tenga buena escala desde el inicio.
+      float a = fabsf(onda);
+      if (ampMedia > 0 && a > 3.0f * ampMedia) a = 3.0f * ampMedia;
+      if (a > amplitud) amplitud += (dedoEstable ? 0.02f : 0.1f) * (a - amplitud);
+      else amplitud *= 0.999f;
+      if (amplitud < 25) amplitud = 25;
+    }
   }
 
   // Onda para la app y el osciloscopio: 50 muestras/s = PROMEDIO de cada 2 lecturas de 100 Hz (no se tiran muestras:
   // mejor relación señal/ruido y sin aliasing). Es la PPG filtrada, con el latido hacia arriba y centrada.
   static uint8_t divisorMuestras = 0;
   static float sumaSalida = 0;
-  float contribucion = midiendo ? filtrado : 0;
+  float contribucion = conOnda ? onda : 0;
   sumaSalida += contribucion;
   valorGraficaActual = (uint16_t)constrain(2048.0f + contribucion * (GANANCIA_ONDA / amplitud), 0, 4095);
   divisorMuestras++;
@@ -1375,14 +1386,20 @@ void enviarPaquete() {
   strIR += "]";
   strRojo += "]";
 
-  // Cliente HTTPS seguro con TLS (o HTTP plano si la URL configurada es http://)
-  WiFiClientSecure clienteSeguro;
-  clienteSeguro.setCACert(ROOT_CA_CERTIFICATE); // Validación estricta de certificado TLS (RF55)
-  clienteSeguro.setTimeout(6);           // lectura/escritura TLS: 6 s como máximo
-  clienteSeguro.setHandshakeTimeout(6);  // handshake TLS: 6 s como máximo (no bloquear el envío)
-  WiFiClient clientePlano;
-
-  HTTPClient http;
+  // Cliente HTTPS seguro con TLS (o HTTP plano si la URL configurada es http://).
+  // Los clientes son PERSISTENTES (keep-alive): el handshake TLS (≈0,5-1 s) se hace una sola vez y no en cada
+  // paquete, lo que permite enviar 5 paquetes por segundo. La validación del certificado no cambia (RF55).
+  static WiFiClientSecure clienteSeguro;
+  static WiFiClient clientePlano;
+  static HTTPClient http;
+  static bool clienteConfigurado = false;
+  if (!clienteConfigurado) {
+    clienteSeguro.setCACert(ROOT_CA_CERTIFICATE); // Validación estricta de certificado TLS (RF55)
+    clienteSeguro.setTimeout(6);           // lectura/escritura TLS: 6 s como máximo
+    clienteSeguro.setHandshakeTimeout(6);  // handshake TLS: 6 s como máximo (no bloquear el envío)
+    clienteConfigurado = true;
+  }
+  http.setReuse(true);
   if (url.startsWith("https://")) http.begin(clienteSeguro, url);
   else                            http.begin(clientePlano, url);
   http.setConnectTimeout(4000);
@@ -1423,8 +1440,12 @@ void enviarPaquete() {
     }
     fallosSeguidos++;
   }
-  http.end();
-  clienteSeguro.stop();
+  http.end();                     // con setReuse(true) la conexión queda abierta para el próximo paquete
+  if (httpCodigo < 0) {
+    // Error de transporte: se cierra la conexión y el próximo envío abre una nueva
+    clienteSeguro.stop();
+    clientePlano.stop();
+  }
 
   if (fallosSeguidos == 5) {
     // La conexión quedó en mal estado: se cierra y el bucle de la tarea la restablece con las credenciales guardadas
@@ -1454,7 +1475,7 @@ void tareaTransmisionWiFi(void *pvParameters) {
   unsigned long ultimoEnvio = 0;
 
   for (;;) {
-    vTaskDelay(100 / portTICK_PERIOD_MS);
+    vTaskDelay(20 / portTICK_PERIOD_MS);
 
     // 1) Peticiones de la app (escaneo / nuevas credenciales)
     int pend = pendiente;
@@ -1505,8 +1526,8 @@ void tareaTransmisionWiFi(void *pvParameters) {
       continue;
     }
 
-    // 4) Transmisión de telemetría: 1 paquete por segundo
-    if (millis() - ultimoEnvio >= 1000) {
+    // 4) Transmisión de telemetría: un paquete cada INTERVALO_ENVIO_MS (≈10 muestras) para que la gráfica responda al instante
+    if (millis() - ultimoEnvio >= INTERVALO_ENVIO_MS) {
       ultimoEnvio = millis();
       enviarPaquete();
     }

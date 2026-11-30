@@ -52,6 +52,7 @@
     "test:rf73": "node scripts/test-rf73-procedimiento-incidentes.mjs",
     "test:rnf13": "node scripts/test-rnf13-mfa-supabase-vercel.mjs",
     "test:rnf04": "node scripts/test-rnf04-latencia-tiempo-real.mjs",
+    "test:rnf04-grafica": "node scripts/test-rnf04-grafica-inmediata.mjs",
     "test:rnf15": "node scripts/test-rnf15-recuperacion-fallas.mjs"
   },
   "dependencies": {

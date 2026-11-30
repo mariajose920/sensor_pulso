@@ -117,10 +117,10 @@ prueba('señal mala (intervalos dispersos o forma que no se repite) no da númer
 prueba('sin dedo: pulso en 0; el calentamiento ya no es de 2 s fijos sino «dedo estable»', /if \(sinDedo\) \{\s+bpmActual = 0;/.test(src) && !/CALENTAMIENTO_MS/.test(src) && /UMBRAL_DEDO = 7000/.test(src))
 
 // Señal enviada: 50 Hz promediando, máximo 100 muestras por paquete, búfer protegido
-prueba('frecuencia enviada 50 Hz, búfer de 4 s (200), relleno de 1 s (50)', /FRECUENCIA_MUESTREO_HZ = 50;/.test(src) && /SAMPLES_PER_BLOCK = 200;/.test(src) && /MUESTRAS_RELLENO = 50;/.test(src))
+prueba('frecuencia enviada 50 Hz, búfer de 4 s (200), relleno de un envío (10) cada 200 ms', /FRECUENCIA_MUESTREO_HZ = 50;/.test(src) && /SAMPLES_PER_BLOCK = 200;/.test(src) && /MUESTRAS_RELLENO = 10;/.test(src) && /INTERVALO_ENVIO_MS = 200;/.test(src))
 prueba('se promedian pares de lecturas de 100 Hz (no se tiran muestras)', /divisorMuestras >= 2/.test(src) && /sumaSalida \* 0\.5f/.test(src) && !/divisorMuestras >= 4/.test(src))
 prueba('la onda va hacia arriba en el latido (IR invertido) y centrada en 24500', /refIr - ir/.test(src) && /24500 \+ offsetAC/.test(src) && /21000 \+ \(int\)\(offsetAC \* 0\.75f\)/.test(src))
-prueba('ganancia lenta y estable: baja con factor 0,999 y sube suave (0,02)', /amplitud \*= 0\.999f/.test(src) && /amplitud \+= 0\.02f/.test(src) && /GANANCIA_ONDA/.test(src))
+prueba('ganancia lenta y estable: baja con factor 0,999 y sube suave (0,02)', /amplitud \*= 0\.999f/.test(src) && /amplitud \+= \(dedoEstable \? 0\.02f : 0\.1f\)/.test(src) && /GANANCIA_ONDA/.test(src))
 prueba('como máximo 100 muestras por paquete; el resto se conserva en orden para el siguiente', /MAX_MUESTRAS_PAQUETE = 100;/.test(src) && /uint16_t irEnvio\[MAX_MUESTRAS_PAQUETE\]/.test(src) && /memmove\(bufferIR, bufferIR \+ cantMuestras/.test(src) && /indiceBuffer = resto;/.test(src))
 prueba('el búfer se escribe y se consume dentro de una sección crítica', /portMUX_TYPE bufMux/.test(src) && (src.match(/portENTER_CRITICAL\(&bufMux\)/g) || []).length >= 2 && (src.match(/portEXIT_CRITICAL\(&bufMux\)/g) || []).length >= 2)
 prueba('la API acepta hasta 200 muestras por canal (RF65)', readFileSync(join(aqui, '..', 'src', 'services', 'sanitizacionService.js'), 'utf8').includes('MAX_MUESTRAS_POR_PAQUETE: 200'))
