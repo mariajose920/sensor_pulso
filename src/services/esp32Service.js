@@ -174,6 +174,10 @@ export const simuladorActivo = ref(false)
 // Última vez (hora de este equipo) que el servidor confirmó datos frescos del ESP32; sirve para tolerar huecos cortos
 let ultimoOkMs = null
 let consultando = false
+// Último paquete WiFi ya graficado: se pide al servidor solo lo posterior (?desde=), sin repetir ni perder muestras
+let ultimoPaqueteWifi = null
+// Sondeo cada 200 ms (el ESP32 envía un paquete cada 200 ms): la gráfica aparece casi al instante al apoyar el dedo
+export const INTERVALO_SONDEO_WIFI_MS = 200
 
 // Hueco corto o consulta fallida: se conservan canales y estado; pasada la tolerancia, se pasa a «desconectado»
 function aplicarHueco(decision) {
@@ -193,7 +197,8 @@ export async function consultarTelemetriaWiFi() {
   if (consultando) return null
   consultando = true
   try {
-    const res = await fetch('/api/esp32/telemetria', {
+    const url = ultimoPaqueteWifi === null ? '/api/esp32/telemetria' : `/api/esp32/telemetria?desde=${ultimoPaqueteWifi}`
+    const res = await fetch(url, {
       headers: { 'Accept': 'application/json' }
     })
     if (!res.ok) throw new Error(`HTTP error ${res.status}`)
@@ -217,6 +222,13 @@ export async function consultarTelemetriaWiFi() {
     }
     ultimoOkMs = Date.now()
 
+    // El mismo paquete que ya se graficó (un servidor sin soporte de ?desde= lo devuelve completo): sin muestras nuevas
+    const canalesRecibidos = Array.isArray(data.canales) ? data.canales : []
+    const canalesNuevos = data.paquete === ultimoPaqueteWifi
+      ? canalesRecibidos.map((c) => ({ ...c, ir: [], rojo: [] }))
+      : canalesRecibidos
+    ultimoPaqueteWifi = Number.isInteger(data.paquete) ? data.paquete : null
+
     esp32State.conectado = data.conectado
     esp32State.ultimoContacto = data.ultimoContacto
     esp32State.dispositivo = data.dispositivo || 'ESP32-Biomedico'
@@ -226,10 +238,10 @@ export async function consultarTelemetriaWiFi() {
     estimadorFrecuenciaWifi.agregar({
       paquete: data.paquete,
       ultimoContacto: data.ultimoContacto,
-      muestras: Array.isArray(data.canales?.[0]?.ir) ? data.canales[0].ir.length : 0
+      muestras: Array.isArray(canalesNuevos[0]?.ir) ? canalesNuevos[0].ir.length : 0
     })
     esp32State.frecuenciaHz = elegirFrecuencia(data.frecuenciaHz, estimadorFrecuenciaWifi.estimar(), esp32State.frecuenciaHz)
-    esp32State.canales = calidadPorCanal(data.canales || [])
+    esp32State.canales = calidadPorCanal(canalesNuevos)
     actualizarBuffersMultiCanal(esp32State.canales)
 
     if (data.ultimoContacto) {
@@ -258,30 +270,90 @@ export async function consultarTelemetriaWiFi() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Reproducción suave: cada paquete trae varias muestras juntas. En vez de pegarlas de golpe (la línea avanza a
+// saltos), se encolan y se pasan a la gráfica en cada cuadro (requestAnimationFrame) al ritmo real de la señal.
+// Si la cola acumula más de RETRASO_MAX_GRAFICA_S (red con ráfagas) se avanza más rápido para no quedar atrasados.
+// Sin requestAnimationFrame (pruebas en Node) las muestras pasan directo, como antes.
+// ---------------------------------------------------------------------------------------------------------------
+const RETRASO_MAX_GRAFICA_S = 0.4
+const colaGrafica = { ir: [], rojo: [] }
+let cuadroGrafica = null
+let ultimoCuadroMs = null
+let creditoMuestras = 0
+
+const hayAnimacion = () => typeof requestAnimationFrame === 'function'
+
+function agregarAlBuffer(ir, rojo) {
+  if (ir.length > 0) {
+    senalBuffer.ir.push(...ir)
+    const sobra = senalBuffer.ir.length - senalBuffer.capacidadMaxima
+    if (sobra > 0) senalBuffer.ir.splice(0, sobra)
+  }
+  if (rojo.length > 0) {
+    senalBuffer.rojo.push(...rojo)
+    const sobra = senalBuffer.rojo.length - senalBuffer.capacidadMaxima
+    if (sobra > 0) senalBuffer.rojo.splice(0, sobra)
+  }
+}
+
+function vaciarColaGrafica() {
+  colaGrafica.ir = []
+  colaGrafica.rojo = []
+  creditoMuestras = 0
+  ultimoCuadroMs = null
+  if (cuadroGrafica !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(cuadroGrafica)
+  cuadroGrafica = null
+}
+
+function cuadroDeGrafica(ahora) {
+  cuadroGrafica = null
+  if (senalBuffer.congelado) { vaciarColaGrafica(); return }
+  const hz = esp32State.frecuenciaHz > 0 ? esp32State.frecuenciaHz : 50
+  // Primer cuadro tras una pausa: se dibuja de inmediato lo que haya (hasta un cuadro de 60 Hz no alcanza ni 1 muestra)
+  const dt = ultimoCuadroMs === null ? 1000 / hz : Math.min(ahora - ultimoCuadroMs, 250)
+  ultimoCuadroMs = ahora
+  creditoMuestras += (dt / 1000) * hz
+  const pendientes = colaGrafica.ir.length
+  const maxPendientes = Math.round(hz * RETRASO_MAX_GRAFICA_S)
+  if (pendientes - creditoMuestras > maxPendientes) creditoMuestras = pendientes - maxPendientes
+  const n = Math.min(pendientes, Math.floor(creditoMuestras))
+  if (n > 0) {
+    creditoMuestras -= n
+    agregarAlBuffer(colaGrafica.ir.splice(0, n), colaGrafica.rojo.splice(0, Math.min(n, colaGrafica.rojo.length)))
+  }
+  if (colaGrafica.ir.length > 0) {
+    cuadroGrafica = requestAnimationFrame(cuadroDeGrafica)
+  } else {
+    // Cola vacía: se detiene y el próximo paquete se empieza a dibujar en el primer cuadro (sin esperar)
+    if (colaGrafica.rojo.length > 0) agregarAlBuffer([], colaGrafica.rojo.splice(0))
+    creditoMuestras = 0
+    ultimoCuadroMs = null
+  }
+}
+
 /**
  * Actualiza el buffer de graficación para el canal seleccionado
  */
 export function actualizarBufferCanal() {
   const canalData = esp32State.canales.find(c => c.canal === senalBuffer.canalSeleccionado)
   if (!canalData) return
+  const ir = Array.isArray(canalData.ir) ? canalData.ir : []
+  const rojo = Array.isArray(canalData.rojo) ? canalData.rojo : []
+  if (ir.length === 0 && rojo.length === 0) return
 
-  if (Array.isArray(canalData.ir) && canalData.ir.length > 0) {
-    canalData.ir.forEach(val => senalBuffer.ir.push(val))
-    while (senalBuffer.ir.length > senalBuffer.capacidadMaxima) {
-      senalBuffer.ir.shift()
-    }
+  if (!hayAnimacion() || ir.length === 0) {
+    agregarAlBuffer(ir, rojo)
+    return
   }
-
-  if (Array.isArray(canalData.rojo) && canalData.rojo.length > 0) {
-    canalData.rojo.forEach(val => senalBuffer.rojo.push(val))
-    while (senalBuffer.rojo.length > senalBuffer.capacidadMaxima) {
-      senalBuffer.rojo.shift()
-    }
-  }
+  colaGrafica.ir.push(...ir)
+  colaGrafica.rojo.push(...rojo)
+  if (cuadroGrafica === null) cuadroGrafica = requestAnimationFrame(cuadroDeGrafica)
 }
 
 // RF16: repetir la medición del canal en pantalla: se descarta lo recibido y se vuelve a evaluar la calidad
 export function repetirMedicionCanal() {
+  vaciarColaGrafica()
   ventanasCalidad.clear()
   reiniciarPulsos()
   senalBuffer.ir = []
@@ -290,6 +362,7 @@ export function repetirMedicionCanal() {
 
 // Finalizar la medición: la señal en pantalla se congela con lo último recibido
 export function finalizarMedicionCanal() {
+  vaciarColaGrafica()
   senalBuffer.congelado = true
 }
 
@@ -304,6 +377,7 @@ export function iniciarNuevaMedicionCanal() {
  */
 export function setCanalOsciloscopio(canalNum) {
   senalBuffer.canalSeleccionado = canalNum
+  vaciarColaGrafica()
   senalBuffer.ir = []
   senalBuffer.rojo = []
   actualizarBufferCanal()
@@ -314,7 +388,7 @@ export function setCanalOsciloscopio(canalNum) {
  * Se recuerda la petición: si aún no hay fuente elegida (o es USB) NO sondea y el
  * sondeo arranca solo cuando el usuario elija WiFi (ver seleccionarFuente).
  */
-export function iniciarSondeoWiFi(intervaloMs = 1000) {
+export function iniciarSondeoWiFi(intervaloMs = INTERVALO_SONDEO_WIFI_MS) {
   detenerSondeoWiFi()
   intervaloSolicitadoMs = intervaloMs
   if (esp32State.fuente !== FUENTES.wifi) return
@@ -324,7 +398,7 @@ export function iniciarSondeoWiFi(intervaloMs = 1000) {
 function arrancarTimerSondeo() {
   pararTimerSondeo()
   consultarTelemetriaWiFi()
-  pollingInterval = setInterval(consultarTelemetriaWiFi, intervaloSolicitadoMs || 1000)
+  pollingInterval = setInterval(consultarTelemetriaWiFi, intervaloSolicitadoMs || INTERVALO_SONDEO_WIFI_MS)
 }
 
 function pararTimerSondeo() {
@@ -458,6 +532,8 @@ const INTERVALO_PUBLICACION_USB_MS = 200
 
 function limpiarEstadoMedicion() {
   ultimoOkMs = null
+  ultimoPaqueteWifi = null
+  vaciarColaGrafica()
   estimadorFrecuenciaWifi.reiniciar()
   esp32State.conectado = false
   esp32State.ultimoContacto = null

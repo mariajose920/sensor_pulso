@@ -232,7 +232,7 @@ async function ejecutarPruebas() {
   console.log('\n--- 4. Recepción de Telemetría ESP32 (/api/esp32/telemetria) ---')
   // --------------------------------------------------------------------------
 
-  await testAsync('ESP32 POST: El uso normal (1 Hz / 60 req/min) no se ve afectado bajo límite de 120 req/min', async () => {
+  await testAsync('ESP32 POST: El uso normal (5 Hz / 300 req/min) no se ve afectado bajo límite de 600 req/min', async () => {
     reiniciarMemoriaLimites()
     const token = 'esp_dispositivo_docente_unach'
 
