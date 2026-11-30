@@ -52,6 +52,12 @@
             vector-effect="non-scaling-stroke"
           />
         </svg>
+        <div v-if="datos.some(d => d.calibracion !== null)" class="calibrando" role="status" data-testid="calibrando-juntas">
+          <span class="ruedita" aria-hidden="true"></span>
+          <template v-for="(d, i) in datos.filter(x => x.calibracion !== null)" :key="'c' + d.canal">
+            {{ i ? ' · ' : '' }}Calibrando canal {{ d.canal }}… {{ d.calibracion }} %
+          </template>
+        </div>
         <!-- Puntos de los picos: HTML centrado (translate -50%) en el vértice exacto de la polilínea -->
         <div class="marcas" aria-hidden="true">
           <template v-for="d in datos" :key="'p' + d.canal">
@@ -136,6 +142,10 @@
               vector-effect="non-scaling-stroke"
             />
           </svg>
+          <div v-if="d.calibracion !== null" class="calibrando" role="status" :data-testid="'calibrando-' + d.canal">
+            <span class="ruedita" aria-hidden="true"></span>
+            Calibrando pulso… {{ d.calibracion }} %
+          </div>
           <div v-if="d.ajustes.picos" class="marcas" aria-hidden="true">
             <span
               v-for="p in d.trazado.marcas"
@@ -177,7 +187,8 @@ import GraficoSpo2Canal from './GraficoSpo2Canal.vue'
 import {
   ofreceElegirVista, vistaEfectiva, acumularMuestras, acumularSpo2, contarMuestrasValidas,
   resumenMetricas, SEGUNDOS_VENTANA_GRAFICA, serieMostrada, picosDeSerie, trazarSerie,
-  debeAcumular, reanudarVentana, ajustesDe, alternarAjuste, leerAjustes, guardarAjustes
+  debeAcumular, reanudarVentana, ajustesDe, alternarAjuste, leerAjustes, guardarAjustes,
+  inicioCalibracion, progresoCalibracion
 } from '../utils/graficasCanales.js'
 import { descargarCsvCanal, descargarPngCanal } from '../utils/exportarCanal.js'
 import { calcularMetricasCanal, PARAMETROS_METRICAS } from '../utils/metricasCanal.js'
@@ -221,12 +232,22 @@ const terminadas = ref({})
 const pausadas = ref({})
 // Filtros por canal (picos / SpO₂ / filtro DSP): se recuerdan durante la sesión
 const ajustes = ref(leerAjustes())
+// Calibración por canal: desde cuándo hay dedo sin pulso todavía (canal -> ms) y la hora del último paquete
+const calibrandoDesde = new Map()
+const ahoraPaquete = ref(Date.now())
 watch(
   () => props.graficables,
   (lista) => {
     const previo = ventanas.value
     const nuevo = new Map()
+    const ahora = Date.now()
+    ahoraPaquete.value = ahora
     for (const g of lista) {
+      const irActual = Array.isArray(g.ir) ? g.ir : g.muestras
+      const hayMuestras = (Array.isArray(irActual) && irActual.length > 0) || (previo.get(g.canal)?.ir.length > 0)
+      const desde = inicioCalibracion(calibrandoDesde.get(g.canal) ?? null, { calidad: g.calidad, bpm: g.bpm, hayMuestras }, ahora)
+      if (desde === null) calibrandoDesde.delete(g.canal)
+      else calibrandoDesde.set(g.canal, desde)
       const v = previo.get(g.canal) || { ir: [], rojo: [], spo2: [], ultimoIr: null, inicio: null }
       if (terminadas.value[g.canal]) { nuevo.set(g.canal, v); continue } // terminada: no se acumula más
       if (!debeAcumular({ pausada: Boolean(pausadas.value[g.canal]) })) { nuevo.set(g.canal, v); continue } // en pausa
@@ -268,6 +289,7 @@ const datos = computed(() =>
       canal: g.canal,
       color: g.color,
       nombre: g.nombre,
+      calibracion: t ? null : progresoCalibracion(calibrandoDesde.get(g.canal) ?? null, ahoraPaquete.value),
       metricas,
       resumenTxt: r,
       ajustes: aj,
@@ -459,6 +481,13 @@ const calculando = computed(() => datos.value.some(d => !d.metricas.muestrasVali
 
 .lienzo { position: relative; margin-top: 0.4rem; background: #0b101a; border: 1px solid #1e293b; border-radius: 0.4rem; }
 .grafica { width: 100%; display: block; }
+/* «Calibrando pulso… %»: sobre la gráfica (que sigue viéndose) mientras el pulso se estabiliza */
+.calibrando { position: absolute; top: 0.4rem; right: 0.5rem; z-index: 1; display: flex; align-items: center; gap: 0.4rem;
+  padding: 0.2rem 0.55rem; border-radius: 999px; background: rgba(15, 23, 42, 0.85); color: #e2e8f0; font-size: 0.8rem; pointer-events: none; }
+.ruedita { width: 0.85rem; height: 0.85rem; border-radius: 50%; border: 2px solid rgba(226, 232, 240, 0.3);
+  border-top-color: #38bdf8; animation: girar-calibrando 0.8s linear infinite; }
+@keyframes girar-calibrando { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .ruedita { animation: none; } }
 .grafica.juntas { height: 220px; }
 .separada .grafica { height: 110px; }
 /* Capa de marcas: ocupa EXACTAMENTE el área del SVG (misma caja), así left/top en % coinciden con el viewBox */

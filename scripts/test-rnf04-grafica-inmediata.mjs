@@ -158,5 +158,19 @@ await prueba('conexión TLS persistente (keep-alive) y con validación de certif
 await prueba('la onda se grafica desde que se apoya el dedo (también en el calentamiento)', () =>
   /onda = emaIr - ir;/.test(ino) && /onda = filtrado;/.test(ino) && /float contribucion = conOnda \? onda : 0;/.test(ino))
 
+console.log('\n--- Indicador «Calibrando pulso» ---')
+const { inicioCalibracion, progresoCalibracion, SEGUNDOS_CALIBRACION } = await import('../src/utils/graficasCanales.js')
+await prueba('sin dedo no calibra', () => inicioCalibracion(null, { calidad: 'sin_dedo', bpm: null, hayMuestras: true }, 5000) === null)
+await prueba('sin muestras no calibra', () => inicioCalibracion(null, { calidad: 'regular', bpm: null, hayMuestras: false }, 5000) === null)
+await prueba('dedo apoyado sin pulso: empieza a calibrar en ese instante', () => inicioCalibracion(null, { calidad: 'regular', bpm: null, hayMuestras: true }, 5000) === 5000)
+await prueba('sigue calibrando desde el mismo inicio', () => inicioCalibracion(5000, { calidad: 'regular', bpm: null, hayMuestras: true }, 9000) === 5000)
+await prueba('con pulso termina la calibración', () => inicioCalibracion(5000, { calidad: 'buena', bpm: 72, hayMuestras: true }, 9000) === null)
+await prueba('el porcentaje avanza con el tiempo', () => progresoCalibracion(0, 0) === 0 && progresoCalibracion(0, SEGUNDOS_CALIBRACION * 500) === 50)
+await prueba('nunca llega a 100 % sin pulso (tope 95 %)', () => progresoCalibracion(0, 60000) === 95)
+await prueba('sin calibración no hay porcentaje', () => progresoCalibracion(null, 1000) === null)
+const vue = readFileSync(join(aqui, '..', 'src', 'components', 'GraficasCanalesPropios.vue'), 'utf8')
+await prueba('la gráfica muestra la ruedita y el porcentaje sobre la curva (que sigue visible)', () =>
+  /class="calibrando"/.test(vue) && /class="ruedita"/.test(vue) && /Calibrando pulso… \{\{ d\.calibracion \}\} %/.test(vue))
+
 console.log(`\n${ok} bien, ${mal} mal`)
 process.exit(mal ? 1 : 0)
