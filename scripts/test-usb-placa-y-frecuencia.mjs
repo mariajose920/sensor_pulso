@@ -108,7 +108,7 @@ prueba('el firmware envía por USB una línea CH1 con tiempo, ir, rojo, pulso, S
 prueba('la línea USB se escribe con el mutex (no se mezcla con @SP)', /void emitirMuestraUsb[\s\S]*?xSemaphoreTake\(serMux[\s\S]*?Serial\.write[\s\S]*?xSemaphoreGive\(serMux\)/.test(ino))
 prueba('se emite una línea por muestra, esté o no lleno el búfer del WiFi', /emitirMuestraUsb\(millis\(\), irMuestra, rojoMuestra\)/.test(ino))
 prueba('el paquete WiFi informa su frecuencia real (50 Hz)', ino.includes('"\\"frecuencia_hz\\":" + String(FRECUENCIA_MUESTREO_HZ)') && /FRECUENCIA_MUESTREO_HZ = 50/.test(ino))
-prueba('el búfer guarda hasta 4 s (200 a 50 Hz) y cada paquete lleva como máximo 100 muestras', /SAMPLES_PER_BLOCK = 200/.test(ino) && ino.includes('MUESTRAS_RELLENO = 50') && /MAX_MUESTRAS_PAQUETE = 100/.test(ino))
+prueba('el búfer guarda hasta 4 s (200 a 50 Hz) y cada paquete lleva como máximo 100 muestras', /SAMPLES_PER_BLOCK = 200/.test(ino) && ino.includes('MUESTRAS_RELLENO = 10') && /MAX_MUESTRAS_PAQUETE = 100/.test(ino))
 prueba('la API acepta hasta 250 muestras por canal (el firmware envía como máximo 100)', leer('../api/esp32/telemetria.js').includes('ch.ir.slice(0, 250)'))
 prueba('la API devuelve la frecuencia informada', /frecuenciaHz: ultimaTelemetria\.frecuenciaHz \|\| null/.test(leer('../api/esp32/telemetria.js')))
 const servicio = leer('../src/services/esp32Service.js')

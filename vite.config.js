@@ -11,11 +11,12 @@ import { asegurarClaveCifradoLocal } from './scripts/claveCifradoLocal.mjs'
 // En local, el ESP32 envía sus datos al servidor de producción (no puede llegar a «localhost»). Para ver esa medición
 // en la versión local, la consulta GET de telemetría se resuelve contra producción cuando allí hay datos frescos.
 // Se desactiva con TELEMETRIA_REMOTA=off o se apunta a otro servidor con TELEMETRIA_REMOTA=https://...
-async function telemetriaRemota() {
+async function telemetriaRemota(consulta = '') {
   const base = process.env.TELEMETRIA_REMOTA || 'https://sensorpulso.vercel.app'
   if (base === 'off') return null
   try {
-    const r = await fetch(base.replace(/\/$/, '') + '/api/esp32/telemetria', { signal: AbortSignal.timeout(3000) })
+    // Se reenvía la consulta (?desde=N) para recibir todas las muestras nuevas y no solo el último paquete
+    const r = await fetch(base.replace(/\/$/, '') + '/api/esp32/telemetria' + consulta, { signal: AbortSignal.timeout(3000) })
     if (!r.ok) return null
     const datos = await r.json()
     return datos && datos.conectado ? datos : null
@@ -30,7 +31,8 @@ function apiDevPlugin() {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         if (req.method === 'GET' && /^\/api\/esp32\/telemetria(?:\?.*)?$/.test(req.url || '')) {
-          const remota = await telemetriaRemota()
+          const consulta = (req.url || '').includes('?') ? (req.url || '').slice((req.url || '').indexOf('?')) : ''
+          const remota = await telemetriaRemota(consulta)
           if (remota) {
             res.statusCode = 200
             res.setHeader('Content-Type', 'application/json')

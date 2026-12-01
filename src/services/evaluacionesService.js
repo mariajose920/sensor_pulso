@@ -2,6 +2,8 @@ import { supabase } from './supabase.js'
 import { camposTipoParaGuardar, ejerciciosParaGuardar, modeloDesdeFila, validarTipoEvaluacion } from '../utils/tiposEvaluacion.js'
 import { explicarErrorBase } from '../utils/erroresBase.js'
 
+const esRemoto = id => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(String(id))
+
 const STORAGE_EVALUACIONES = 'sensor_pulso_evaluaciones_locales'
 const CODIGO_VIOLA_CHECK = '23514'
 
@@ -371,124 +373,130 @@ export async function obtenerEvaluacionesPrecargadas() {
 /**
  * RF105: Crea una evaluación desde cero o a partir de una precargada, incluyendo preguntas.
  */
-export async function crearEvaluacion({ 
-  aulaId, 
-  creadorId, 
-  titulo, 
-  descripcion, 
-  modelo, 
-  preguntas = [], 
+export async function crearEvaluacion({
+  aulaId,
+  creadorId,
+  titulo,
+  descripcion,
+  modelo,
+  preguntas = [],
   precargada = false,
   precargadaBaseId = null,
-  puedeGestionar 
+  puedeGestionar
 }) {
-  if (!puedeGestionar) return { success: false, error: 'No tienes permiso para crear evaluaciones.' }
-  if (!aulaId) return { success: false, error: 'Elige el aula de la evaluación.' }
-  if (!titulo || !titulo.trim()) return { success: false, error: 'El título es obligatorio.' }
-  
-  // RF107: salvo al duplicar una precargada (el profesor la completa después), la comparación exige referencia
-  const exigirReferencia = !precargadaBaseId && !precargada
-  const errores = validarTipoEvaluacion(modelo, { exigirReferencia })
-  if (errores.length) return { success: false, error: errores[0] }
+  try {
+    if (!puedeGestionar) return { success: false, error: 'No tienes permiso para crear evaluaciones.' }
+    if (!aulaId) return { success: false, error: 'Elige el aula de la evaluación.' }
+    if (!titulo || !titulo.trim()) return { success: false, error: 'El título es obligatorio.' }
 
-  const fila = {
-    aula_id: aulaId,
-    creador_id: creadorId,
-    titulo: titulo.trim(),
-    descripcion: (descripcion || '').trim() || null,
-    precargada: false,
-    ...camposTipoParaGuardar(modelo, { exigirReferencia })
-  }
+    // RF107: salvo al duplicar una precargada (el profesor la completa después), la comparación exige referencia
+    const exigirReferencia = !precargadaBaseId && !precargada
+    const errores = validarTipoEvaluacion(modelo, { exigirReferencia })
+    if (errores.length) return { success: false, error: errores[0] }
 
-  // 1. Guardar en Supabase si hay sesión real activa (sin ocultar errores reales)
-  const conSesion = await tieneSesionSupabaseReal()
-  if (conSesion) {
-    const { data, error } = await supabase.from('evaluaciones').insert(fila).select().single()
-    if (error || !data) {
-      return {
-        success: false,
-        origen: 'supabase',
-        error: explicarErrorBase(error, fila.tipo)
-      }
+    const fila = {
+      aula_id: aulaId,
+      creador_id: creadorId,
+      titulo: titulo.trim(),
+      descripcion: (descripcion || '').trim() || null,
+      precargada: false,
+      ...camposTipoParaGuardar(modelo, { exigirReferencia })
     }
 
-    // RF107: ejercicios de una evaluación mixta
-    const filasEjercicios = ejerciciosParaGuardar(modelo, { exigirReferencia })
-    if (filasEjercicios.length) {
-      const { error: errEj } = await supabase.from('evaluacion_ejercicios')
-        .insert(filasEjercicios.map((f) => ({ ...f, evaluacion_id: data.id })))
-      if (errEj) {
-        // No dejar una evaluación mixta sin sus ejercicios
-        await supabase.from('evaluaciones').delete().eq('id', data.id)
-        return { success: false, origen: 'supabase', error: explicarErrorBase(errEj, fila.tipo) }
+    // 1. Guardar en Supabase si hay sesión real activa (sin ocultar errores reales)
+    const conSesion = esRemoto(aulaId) || await tieneSesionSupabaseReal()
+    if (conSesion) {
+      const { data, error } = await supabase.from('evaluaciones').insert(fila).select().single()
+      if (error || !data) {
+        return {
+          success: false,
+          origen: 'supabase',
+          error: explicarErrorBase(error, fila.tipo)
+        }
       }
-    }
 
-    // Guardar o vincular preguntas asociadas si se proporcionaron
-    if (preguntas && preguntas.length > 0) {
-      for (let i = 0; i < preguntas.length; i++) {
-        const p = preguntas[i]
-        const esUuidBanco = /^[0-9a-f-]{36}$/i.test(String(p.bancoId || ''))
-        let preguntaIdFinal = esUuidBanco ? p.bancoId : null
+      // RF107: ejercicios de una evaluación mixta
+      const filasEjercicios = ejerciciosParaGuardar(modelo, { exigirReferencia })
+      if (filasEjercicios.length) {
+        const { error: errEj } = await supabase.from('evaluacion_ejercicios')
+          .insert(filasEjercicios.map((f) => ({ ...f, evaluacion_id: data.id })))
+        if (errEj) {
+          // No dejar una evaluación mixta sin sus ejercicios
+          await supabase.from('evaluaciones').delete().eq('id', data.id)
+          return { success: false, origen: 'supabase', error: explicarErrorBase(errEj, fila.tipo) }
+        }
+      }
 
-        if (!preguntaIdFinal) {
-          const { data: pregData, error: errPreg } = await supabase.from('preguntas').insert({
-            autor_id: creadorId,
-            enunciado: p.enunciado,
-            tipo: p.tipo || 'opcion_multiple',
-            opciones: p.tipo === 'opcion_multiple' ? (p.opciones || null) : null,
-            puntaje: Number(p.puntaje) || 10,
-            etiquetas: Array.isArray(p.etiquetas) ? p.etiquetas : [],
-            compartida: !!p.compartida
-          }).select().single()
+      // Guardar o vincular preguntas asociadas si se proporcionaron
+      if (preguntas && preguntas.length > 0) {
+        for (let i = 0; i < preguntas.length; i++) {
+          const p = preguntas[i]
+          const esUuidBanco = /^[0-9a-f-]{36}$/i.test(String(p.bancoId || ''))
+          let preguntaIdFinal = esUuidBanco ? p.bancoId : null
 
-          if (errPreg || !pregData) {
-            return {
-              success: false,
-              origen: 'supabase',
-              error: `Evaluación creada, pero falló guardar la pregunta #${i + 1}: ${errPreg?.message || 'error desconocido'}`
+          if (!preguntaIdFinal) {
+            const { data: pregData, error: errPreg } = await supabase.from('preguntas').insert({
+              autor_id: creadorId,
+              enunciado: p.enunciado,
+              tipo: p.tipo || 'opcion_multiple',
+              opciones: (p.tipo || 'opcion_multiple') === 'opcion_multiple' ? (p.opciones || null) : null,
+              puntaje: Number(p.puntaje) || 10,
+              etiquetas: Array.isArray(p.etiquetas) ? p.etiquetas : [],
+              compartida: !!p.compartida
+            }).select().single()
+
+            if (errPreg || !pregData) {
+              return {
+                success: false,
+                origen: 'supabase',
+                error: `Evaluación creada, pero falló guardar la pregunta #${i + 1}: ${errPreg?.message || 'error desconocido'}`
+              }
+            }
+
+            preguntaIdFinal = pregData.id
+            if (p.tipo !== 'abierta' && p.respuesta_correcta !== undefined && p.respuesta_correcta !== null && p.respuesta_correcta !== '') {
+              const { error: errorClave } = await supabase.from('preguntas_claves').upsert({
+                pregunta_id: pregData.id,
+                correcta: p.respuesta_correcta,
+                explicacion: p.explicacion || null
+              })
+              if (errorClave) return { success: false, origen: 'supabase', error: `Evaluación incompleta: no se guardó la clave de la pregunta #${i + 1}: ${errorClave.message}` }
             }
           }
 
-          preguntaIdFinal = pregData.id
-          if (p.tipo !== 'abierta' && p.respuesta_correcta !== undefined && p.respuesta_correcta !== null && p.respuesta_correcta !== '') {
-            await supabase.from('preguntas_claves').upsert({
-              pregunta_id: pregData.id,
-              correcta: p.respuesta_correcta,
-              explicacion: p.explicacion || null
-            })
-          }
-        }
-
-        const { error: errVinculo } = await supabase.from('evaluacion_preguntas').insert({
-          evaluacion_id: data.id,
-          pregunta_id: preguntaIdFinal,
-          orden: i + 1,
-          puntaje: Number(p.puntaje) || 10
-        })
-        if (errVinculo) {
-          return {
-            success: false,
-            origen: 'supabase',
-            error: `Evaluación creada, pero falló vincular la pregunta #${i + 1}: ${errVinculo.message}`
+          const { error: errVinculo } = await supabase.from('evaluacion_preguntas').insert({
+            evaluacion_id: data.id,
+            pregunta_id: preguntaIdFinal,
+            orden: i + 1,
+            puntaje: Number(p.puntaje) || 10
+          })
+          if (errVinculo) {
+            return {
+              success: false,
+              origen: 'supabase',
+              error: `Evaluación creada, pero falló vincular la pregunta #${i + 1}: ${errVinculo.message}`
+            }
           }
         }
       }
+      return { success: true, origen: 'supabase', data: { ...data, evaluacion_ejercicios: filasEjercicios, preguntas, precargadaBaseId, origen: 'supabase' } }
     }
-    return { success: true, origen: 'supabase', data: { ...data, evaluacion_ejercicios: filasEjercicios, preguntas, precargadaBaseId, origen: 'supabase' } }
-  }
 
-  // 2. Respaldo local en pruebas Node o sesión demo sin JWT
-  const local = { 
-    ...fila, 
-    evaluacion_ejercicios: ejerciciosParaGuardar(modelo, { exigirReferencia }),
-    id: `eval-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, 
-    preguntas, 
-    precargadaBaseId,
-    creado_en: new Date().toISOString() 
+    // 2. Respaldo local en pruebas Node o sesión demo sin JWT
+    const local = {
+      ...fila,
+      evaluacion_ejercicios: ejerciciosParaGuardar(modelo, { exigirReferencia }),
+      id: `eval-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      preguntas,
+      precargadaBaseId,
+      creado_en: new Date().toISOString()
+    }
+    guardarLocales([local, ...cargarLocales()])
+    return { success: true, origen: 'local', data: local }
+
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
   }
-  guardarLocales([local, ...cargarLocales()])
-  return { success: true, origen: 'local', data: local }
 }
 
 /**
@@ -523,8 +531,8 @@ export async function duplicarEvaluacion({ evaluacionOriginalId, aulaId, creador
     return { success: false, error: 'No se encontró la evaluación original para duplicar.' }
   }
 
-  const nuevoTitulo = origen.precargada 
-    ? origen.titulo 
+  const nuevoTitulo = origen.precargada
+    ? origen.titulo
     : (origen.titulo.startsWith('[Copia]') ? origen.titulo : `[Copia] ${origen.titulo}`)
 
   const modelo = modeloDesdeFila(origen)
@@ -550,7 +558,7 @@ export async function contarIntentos(evaluacionId) {
       .eq('evaluacion_id', evaluacionId)
     if (!error) return count || 0
   } catch (_) {}
-  return 0
+  return esRemoto(evaluacionId) ? null : 0
 }
 
 /** Cambia el tipo, el ejercicio y el criterio, salvo que ya existan intentos */
@@ -558,7 +566,9 @@ export async function actualizarTipoEvaluacion({ evaluacionId, modelo, puedeGest
   if (!puedeGestionar) return { success: false, error: 'No tienes permiso para editar evaluaciones.' }
   const errores = validarTipoEvaluacion(modelo, { exigirReferencia: true })
   if (errores.length) return { success: false, error: errores[0] }
-  if ((await contarIntentos(evaluacionId)) > 0) {
+  const intentos = await contarIntentos(evaluacionId)
+  if (intentos === null) return { success: false, error: 'No se pudo comprobar si existen intentos. Reintenta antes de editar.' }
+  if (intentos > 0) {
     return { success: false, error: 'La evaluación ya tiene intentos de estudiantes: no se puede cambiar el tipo.' }
   }
 
@@ -568,7 +578,8 @@ export async function actualizarTipoEvaluacion({ evaluacionId, modelo, puedeGest
     const { data, error } = await supabase.from('evaluaciones').update(campos).eq('id', evaluacionId).select().single()
     if (!error && data) {
       // RF107: los ejercicios de la mixta se reemplazan completos (no hay intentos, se validó arriba)
-      await supabase.from('evaluacion_ejercicios').delete().eq('evaluacion_id', evaluacionId)
+      const { error: errorBorrado } = await supabase.from('evaluacion_ejercicios').delete().eq('evaluacion_id', evaluacionId)
+      if (errorBorrado) return { success: false, error: `Cambio incompleto: ${errorBorrado.message}` }
       if (filasEjercicios.length) {
         const { error: errEj } = await supabase.from('evaluacion_ejercicios')
           .insert(filasEjercicios.map((f) => ({ ...f, evaluacion_id: evaluacionId })))
@@ -580,7 +591,10 @@ export async function actualizarTipoEvaluacion({ evaluacionId, modelo, puedeGest
     if (error && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(evaluacionId))) {
       return { success: false, error: explicarErrorBase(error, campos.tipo) }
     }
-  } catch (_) {}
+  } catch (error) {
+    if (esRemoto(evaluacionId)) return { success: false, error: error.message }
+  }
+  if (esRemoto(evaluacionId)) return { success: false, error: 'No se confirmó el cambio en la base.' }
 
   const locales = cargarLocales()
   const i = locales.findIndex((e) => e.id === evaluacionId)
@@ -592,24 +606,29 @@ export async function actualizarTipoEvaluacion({ evaluacionId, modelo, puedeGest
 
 /** Evaluaciones de un aula */
 export async function obtenerEvaluacionesAula(aulaId) {
-  const conSesion = await tieneSesionSupabaseReal()
-  if (conSesion) {
-    const { data, error } = await supabase
-      .from('evaluaciones')
-      .select('*, evaluacion_ejercicios(id, orden, ejercicio, criterio, puntaje), evaluacion_preguntas(pregunta_id, orden, puntaje, preguntas(id, enunciado, tipo, opciones, puntaje, etiquetas, compartida))')
-      .eq('aula_id', aulaId)
-      .order('creado_en', { ascending: false })
-    if (error) return { success: false, error: error.message, data: [] }
-    const remotas = (data || []).map((e) => ({
-      ...e,
-      preguntas: mapearPreguntasEvaluacion(e),
-      origen: 'supabase'
-    }))
-    return { success: true, data: remotas }
-  }
+  try {
+    const conSesion = esRemoto(aulaId) || await tieneSesionSupabaseReal()
+    if (conSesion) {
+      const { data, error } = await supabase
+        .from('evaluaciones')
+        .select('*, evaluacion_ejercicios(id, orden, ejercicio, criterio, puntaje), evaluacion_preguntas(pregunta_id, orden, puntaje, preguntas(id, enunciado, tipo, opciones, puntaje, etiquetas, compartida))')
+        .eq('aula_id', aulaId)
+        .order('creado_en', { ascending: false })
+      if (error) return { success: false, error: error.message, data: [] }
+      const remotas = (data || []).map((e) => ({
+        ...e,
+        preguntas: mapearPreguntasEvaluacion(e),
+        origen: 'supabase'
+      }))
+      return { success: true, data: remotas }
+    }
 
-  const locales = cargarLocales().filter((e) => e.aula_id === aulaId).map((e) => ({ ...e, origen: 'local' }))
-  return { success: true, data: locales }
+    const locales = cargarLocales().filter((e) => e.aula_id === aulaId).map((e) => ({ ...e, origen: 'local' }))
+    return { success: true, data: locales }
+
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
+  }
 }
 
 // ============================================================================
@@ -664,8 +683,8 @@ export async function asignarEvaluacion({
     if (!error && data) {
       return { success: true, data }
     }
-    if (error && esDeLaBase) {
-      return { success: false, error: error.message || 'No se pudo asignar la evaluación.' }
+    if (esDeLaBase) {
+      return { success: false, error: error?.message || 'No se pudo asignar la evaluación.' }
     }
   } catch (errorRed) {
     if (esDeLaBase) return { success: false, error: `No se pudo asignar la evaluación: ${errorRed.message}` }
@@ -714,30 +733,40 @@ export async function eliminarEvaluacion({ evaluacionId, puedeGestionar = true }
 }
 
 export async function controlarEvaluacionEnVivo(evaluacionId, accion) {
-  const { data, error } = await supabase.rpc('controlar_evaluacion_en_vivo', {
-    p_evaluacion_id: evaluacionId,
-    p_accion: accion
-  })
+  try {
+    const { data, error } = await supabase.rpc('controlar_evaluacion_en_vivo', {
+      p_evaluacion_id: evaluacionId,
+      p_accion: accion
+    })
 
-  return error
-    ? { success: false, error: error.message }
-    : { success: true, data }
+    return error
+      ? { success: false, error: error.message }
+      : { success: true, data }
+
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
+  }
 }
 
 /**
  * RF104: Obtener asignaciones de una evaluación específica
  */
 export async function obtenerAsignacionesEvaluacion(evaluacionId) {
-  if (!evaluacionId) return { success: true, data: [] }
+  try {
+    if (!evaluacionId) return { success: true, data: [] }
 
-  const { data, error } = await supabase
-    .from('evaluacion_asignaciones')
-    .select('*')
-    .eq('evaluacion_id', evaluacionId)
+    const { data, error } = await supabase
+      .from('evaluacion_asignaciones')
+      .select('*')
+      .eq('evaluacion_id', evaluacionId)
 
-  return error
-    ? { success: false, error: error.message, data: [] }
-    : { success: true, data }
+    return error
+      ? { success: false, error: error.message, data: [] }
+      : { success: true, data }
+
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
+  }
 }
 
 // ----------------------------------------------------------------------------

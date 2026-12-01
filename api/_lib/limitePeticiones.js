@@ -17,13 +17,14 @@
 import { createClient } from '@supabase/supabase-js'
 
 export const LIMITES_PETICIONES_CONFIG = {
-  // ESP32: a 1 Hz normal envía 60 peticiones/min. Un límite de 120 peticiones/min
-  // provee un margen del 100% para reintentos y asegura que "el uso normal no se ve afectado"
-  ESP32_POST_MAXIMO: 120,
+  // ESP32: envía 5 paquetes/s (uno cada 200 ms, gráfica casi inmediata) = 300 peticiones/min. Un límite de
+  // 600 peticiones/min provee un margen del 100% para reintentos y asegura que "el uso normal no se ve afectado"
+  ESP32_POST_MAXIMO: 600,
   ESP32_POST_SEGUNDOS: 60,
 
-  // Consultas GET de estado en vivo de telemetría (sondeo web normal a 1 Hz = 60 req/min)
-  ESP32_GET_MAXIMO: 120,
+  // Consultas GET de estado en vivo de telemetría (sondeo web normal cada 200 ms = 300 req/min por pantalla;
+  // el límite es por IP y varias pantallas de un laboratorio pueden compartirla)
+  ESP32_GET_MAXIMO: 1200,
   ESP32_GET_SEGUNDOS: 60,
 
   // Endpoints estándar de la API (cifrado/descifrado de salud)

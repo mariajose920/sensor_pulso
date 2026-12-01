@@ -1,4 +1,3 @@
-import nodemailer from 'nodemailer'
 
 /**
  * Envío de correos desde una cuenta de Gmail por SMTP (RF100).
@@ -54,7 +53,7 @@ export function traducirErrorCorreo(error) {
  */
 export async function enviarMensajes(mensajes) {
   const { usuario, clave } = leerConfiguracionCorreo()
-  const transporte = transporteInyectado || nodemailer.createTransport({
+  const transporte = transporteInyectado || (await import('nodemailer')).default.createTransport({
     host: 'smtp.gmail.com',
     port: 465,
     secure: true,

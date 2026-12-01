@@ -578,6 +578,10 @@ const cargarAuditoria = async () => {
   cargandoAuditoria.value = false
   if (res.success) {
     historialAuditoria.value = res.data
+  } else {
+    historialAuditoria.value = []
+    feedbackExito.value = false
+    feedbackMensaje.value = res.error
   }
 }
 
@@ -622,9 +626,10 @@ const confirmarCambioRol = async () => {
   if (res.success) {
     feedbackExito.value = true
     feedbackMensaje.value = `El rol de ${usuarioSeleccionado.value.correo} fue actualizado y auditado exitosamente.`
+    const cuentaModificadaId = usuarioSeleccionado.value.id
     cerrarModal()
     await Promise.all([cargarUsuarios(), cargarAuditoria()])
-    if (usuarioSeleccionado.value.id === currentUserId.value) {
+    if (cuentaModificadaId === currentUserId.value) {
       await refrescarPerfil()
     }
   } else {
@@ -634,11 +639,18 @@ const confirmarCambioRol = async () => {
 }
 
 const abrirModalPermisos = async (cuenta) => {
+  permisosForm.value = { ...PERMISOS_DEFAULT }
   profesorSeleccionado.value = cuenta
   modalPermisosAbierto.value = true
   cargandoPermisos.value = true
   const res = await obtenerPermisosProfesor(cuenta.id)
   cargandoPermisos.value = false
+  if (!res.success) {
+    cerrarModalPermisos()
+    feedbackExito.value = false
+    feedbackMensaje.value = res.error
+    return
+  }
   if (res.success && res.data) {
     permisosForm.value = {
       crear_aulas: !!res.data.crear_aulas,

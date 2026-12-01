@@ -27,6 +27,51 @@ let ultimaTelemetria = {
 const bufferPaquetes = []
 const MAX_HISTORIAL = 50
 
+// Últimos paquetes con sus muestras. El ESP32 envía 5 paquetes/s y la web consulta con `?desde=<último paquete visto>`:
+// se le entregan TODAS las muestras nuevas (ni repetidas ni perdidas) aunque su sondeo no coincida con los envíos.
+const paquetesRecientes = []
+const MAX_PAQUETES_RECIENTES = 25 // ≈5 s de señal
+
+// Validación del token del dispositivo en caché: a 5 paquetes/s no se consulta la base en cada paquete.
+// Un dispositivo revocado deja de aceptarse como máximo CACHE_DISPOSITIVO_MS después (RF54).
+const CACHE_DISPOSITIVO_MS = 30000
+const cacheDispositivos = new Map() // tokenHash -> { id, nombre, hasta }
+// El «último contacto» del dispositivo y el latido de la sesión se escriben en la base como máximo cada 5 s
+const INTERVALO_LATIDO_BD_MS = 5000
+const ultimoLatidoBd = new Map() // dispositivoId -> ms
+
+/** Solo para pruebas: vacía las cachés en memoria. */
+export function reiniciarEstadoTelemetria() {
+  paquetesRecientes.length = 0
+  bufferPaquetes.length = 0
+  cacheDispositivos.clear()
+  ultimoLatidoBd.clear()
+  ultimaTelemetria = { conectado: false, ultimoContacto: null, dispositivo: null, ip: null, rssi: null, paquete: 0, canales: [] }
+}
+
+/**
+ * Canales con las muestras de todos los paquetes posteriores a `desde`, en orden.
+ * Sin `desde` válido (o si la placa se reinició y el contador volvió atrás) se entrega solo el último paquete.
+ * Si `desde` es el último paquete, los canales van sin muestras nuevas (nada que graficar).
+ * @param {number|null} desde
+ */
+export function canalesDesde(desde) {
+  const ultimo = ultimaTelemetria
+  if (!Number.isInteger(desde) || desde < 0 || desde > ultimo.paquete || paquetesRecientes.length === 0) return ultimo.canales
+  const nuevos = paquetesRecientes.filter((p) => p.paquete > desde)
+  return ultimo.canales.map((c) => {
+    const ir = []
+    const rojo = []
+    for (const p of nuevos) {
+      const del = p.canales.find((x) => x.canal === c.canal)
+      if (!del) continue
+      if (Array.isArray(del.ir)) ir.push(...del.ir)
+      if (Array.isArray(del.rojo)) rojo.push(...del.rojo)
+    }
+    return { ...c, ir, rojo }
+  })
+}
+
 /**
  * Detecta e informa dinámicamente el protocolo de transporte realmente utilizado.
  * Cumple con el criterio de aceptación del RF55: "La API informa el protocolo real".
@@ -66,6 +111,15 @@ export function detectarProtocoloReal(req) {
     versionTls: tlsVersion,
     versionHttp
   }
+}
+
+// Paquetes por segundo recibidos en los últimos paquetes del historial
+function tasaRecepcion() {
+  if (bufferPaquetes.length < 2) return '0.0 Hz'
+  const primero = new Date(bufferPaquetes[0].t).getTime()
+  const ultimo = new Date(bufferPaquetes[bufferPaquetes.length - 1].t).getTime()
+  const segundos = (ultimo - primero) / 1000
+  return segundos > 0 ? `${((bufferPaquetes.length - 1) / segundos).toFixed(1)} Hz` : '0.0 Hz'
 }
 
 // Handler compatible con Vercel Serverless Functions y Vite Middleware
@@ -133,6 +187,8 @@ export default async function handler(req, res) {
     if (!permitido) return
 
     const ahora = Date.now()
+    const desdeTexto = new URL(req.url || '/', 'http://localhost').searchParams.get('desde')
+    const desde = desdeTexto !== null && /^\d{1,12}$/.test(desdeTexto) ? Number(desdeTexto) : null
     const estaConectado = ultimaTelemetria.ultimoContacto && (ahora - new Date(ultimaTelemetria.ultimoContacto).getTime() < VENTANA_CONECTADO_MS)
     const infoTransporte = detectarProtocoloReal(req)
 
@@ -146,10 +202,10 @@ export default async function handler(req, res) {
       rssi: ultimaTelemetria.rssi,
       paquete: ultimaTelemetria.paquete,
       frecuenciaHz: ultimaTelemetria.frecuenciaHz || null,
-      canales: ultimaTelemetria.canales,
+      canales: canalesDesde(desde),
       estadisticas: {
         totalPaquetes: bufferPaquetes.length,
-        tasaRecepcionEstimada: bufferPaquetes.length >= 2 ? '1.0 Hz' : '0.0 Hz'
+        tasaRecepcionEstimada: tasaRecepcion()
       },
       // RF55: Metadatos reales del transporte y cifrado (informa el protocolo real dinámico)
       cifrado: {
@@ -239,7 +295,12 @@ export default async function handler(req, res) {
       let dispositivoNombre = datosSeguros.dispositivo || 'ESP32-Generico'
 
       const supabaseAdmin = getAdminSupabase()
-      if (supabaseAdmin) {
+      const enCache = cacheDispositivos.get(tokenHash)
+      if (supabaseAdmin && enCache && enCache.hasta > Date.now()) {
+        dispositivoValido = true
+        dispositivoId = enCache.id
+        dispositivoNombre = enCache.nombre
+      } else if (supabaseAdmin) {
         try {
           // Consultar dispositivo activo por su hash de token (RF54)
           const { data: disp, error: dispErr } = await supabaseAdmin
@@ -252,12 +313,9 @@ export default async function handler(req, res) {
             dispositivoValido = true
             dispositivoId = disp.id
             dispositivoNombre = disp.nombre
-
-            // Actualizar último contacto en base de datos
-            await supabaseAdmin
-              .from('dispositivos')
-              .update({ ultimo_contacto: new Date().toISOString() })
-              .eq('id', disp.id)
+            cacheDispositivos.set(tokenHash, { id: disp.id, nombre: disp.nombre, hasta: Date.now() + CACHE_DISPOSITIVO_MS })
+          } else {
+            cacheDispositivos.delete(tokenHash)
           }
         } catch (dbErr) {
           console.warn('[ESP32 Ingest] Error consultando Supabase:', dbErr.message)
@@ -300,6 +358,11 @@ export default async function handler(req, res) {
         canales: canalesProcesados
       }
 
+      paquetesRecientes.push({ paquete: ultimaTelemetria.paquete, canales: canalesProcesados })
+      // Si la placa se reinició (el contador volvió atrás) los paquetes viejos ya no sirven
+      while (paquetesRecientes.length > 1 && paquetesRecientes[0].paquete >= ultimaTelemetria.paquete) paquetesRecientes.shift()
+      if (paquetesRecientes.length > MAX_PAQUETES_RECIENTES) paquetesRecientes.shift()
+
       bufferPaquetes.push({
         t: ahoraIso,
         paquete: ultimaTelemetria.paquete,
@@ -309,8 +372,18 @@ export default async function handler(req, res) {
         bufferPaquetes.shift()
       }
 
-      // 7. Si Supabase admin está disponible, actualizar latido de sesión activa
-      if (supabaseAdmin && dispositivoId) {
+      // 7. Si Supabase admin está disponible, actualizar último contacto y latido de sesión activa (cada 5 s como máximo)
+      const ahoraMs = Date.now()
+      if (supabaseAdmin && dispositivoId && ahoraMs - (ultimoLatidoBd.get(dispositivoId) || 0) >= INTERVALO_LATIDO_BD_MS) {
+        ultimoLatidoBd.set(dispositivoId, ahoraMs)
+        try {
+          await supabaseAdmin
+            .from('dispositivos')
+            .update({ ultimo_contacto: ahoraIso })
+            .eq('id', dispositivoId)
+        } catch (dbErr) {
+          console.warn('[ESP32 Ingest] Error actualizando último contacto:', dbErr.message)
+        }
         try {
           await supabaseAdmin
             .from('sesiones_medicion')

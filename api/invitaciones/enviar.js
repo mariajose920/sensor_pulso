@@ -1,3 +1,4 @@
+import { verificarSesion } from '../_lib/sesion.js'
 import { validarCorreoInstitucional } from '../../src/utils/validators.js'
 import { MAX_INVITACIONES_POR_ENVIO } from '../../src/utils/correosInvitacion.js'
 import { aplicarLimitePeticiones, extraerIp, LIMITES_PETICIONES_CONFIG } from '../_lib/limitePeticiones.js'
@@ -92,7 +93,7 @@ function construirCorreo({ correo, codigo, nombreAula, nombreDocente, urlUnirse,
           </div>
         </div>
         <div class="footer">
-          Este código es personal para tu cuenta de estudiante. Si tienes dudas, consulta con tu docente.
+          Este código permite ingresar al aula con tu cuenta institucional. Si tienes dudas, consulta con tu docente.
         </div>
       </div>
     </body>
@@ -188,9 +189,25 @@ export default async function handler(req, res) {
     return responder(res, 400, { ok: false, error: 'El código de acceso del aula es obligatorio.' })
   }
 
-  const nombreAula = (aulaNombre || 'Aula Virtual').trim()
-  const nombreDocente = (profesorNombre || 'Tu Docente').trim()
   const codigoLimpio = codigo.trim().toUpperCase()
+  let nombreAula, nombreDocente
+  try {
+    const sesion = await verificarSesion(req)
+    if (!sesion) return responder(res, 401, { ok: false, error: 'Inicia sesión para enviar invitaciones.' })
+    const { db, usuario } = sesion
+    const { data: aula, error } = await db.from('aulas').select('id, nombre, profesor_id, codigo_activo').eq('codigo', codigoLimpio).maybeSingle()
+    if (error || !aula || !aula.codigo_activo) return responder(res, 403, { ok: false, error: 'El aula no está disponible o el código está desactivado.' })
+    const { data: admin, error: errorAdmin } = await db.rpc('es_admin')
+    const { data: mfa, error: errorMfa } = await db.rpc('mfa_ok')
+    if (errorAdmin || errorMfa || !mfa || (!admin && aula.profesor_id !== usuario.id)) {
+      return responder(res, 403, { ok: false, error: 'Solo el profesor del aula o un administrador con MFA puede invitar.' })
+    }
+    const { data: perfil } = await db.from('perfiles').select('nombre').eq('id', usuario.id).maybeSingle()
+    nombreAula = aula.nombre
+    nombreDocente = perfil?.nombre || 'Docente'
+  } catch (_) {
+    return responder(res, 503, { ok: false, error: 'No se pudo verificar la autorización. Intenta de nuevo.' })
+  }
 
   // 3. Cuenta de Gmail que envía (secretos exclusivos del servidor, RF69)
   if (!leerConfiguracionCorreo().configurado) {

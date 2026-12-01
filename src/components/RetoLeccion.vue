@@ -1,7 +1,8 @@
 <script setup>
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useAuth } from '../composables/useAuth.js'
 import { supabase } from '../services/supabase.js'
+import { mezclarOpcionesReto } from '../utils/opcionesReto.js'
 
 const props = defineProps({
   slug: { type: String, required: true },
@@ -13,8 +14,19 @@ const respuestas = ref({})
 const resultado = ref(null)
 const enviando = ref(false)
 const error = ref('')
+const preguntasMostradas = ref([])
+let versionReto = 0
 
-const listo = computed(() => props.preguntas.every(pregunta => respuestas.value[pregunta.id]))
+watch(() => [props.slug, props.preguntas, isAuthenticated.value], () => {
+  versionReto++
+  enviando.value = false
+  preguntasMostradas.value = mezclarOpcionesReto(props.preguntas)
+  respuestas.value = {}
+  resultado.value = null
+  error.value = ''
+}, { immediate: true })
+
+const listo = computed(() => preguntasMostradas.value.length > 0 && preguntasMostradas.value.every(pregunta => respuestas.value[pregunta.id]))
 
 const textoCorrecto = (pregunta) => {
   const idCorrecto = resultado.value.correccion[pregunta.id].correcta
@@ -22,7 +34,8 @@ const textoCorrecto = (pregunta) => {
 }
 
 const corregir = async () => {
-  if (!listo.value || enviando.value) return
+  if (!isAuthenticated.value || !listo.value || enviando.value) return
+  const versionEnviada = versionReto
 
   enviando.value = true
   error.value = ''
@@ -33,9 +46,12 @@ const corregir = async () => {
       p_respuestas: respuestas.value
     })
 
+    if (versionEnviada !== versionReto) return
     if (fallo) throw fallo
+    if (!data?.correccion || !preguntasMostradas.value.every(p => data.correccion[p.id])) throw new Error("No se recibió la corrección completa. Reintenta.")
     resultado.value = data
   } catch (fallo) {
+    if (versionEnviada !== versionReto) return
     error.value = fallo.message || 'No se pudo corregir el reto. Intenta de nuevo.'
   } finally {
     enviando.value = false
@@ -46,6 +62,7 @@ const repetir = () => {
   respuestas.value = {}
   resultado.value = null
   error.value = ''
+  preguntasMostradas.value = mezclarOpcionesReto(preguntasMostradas.value)
 }
 </script>
 
@@ -59,13 +76,13 @@ const repetir = () => {
     </p>
 
     <form v-else @submit.prevent="corregir">
-      <fieldset v-for="pregunta in preguntas" :key="pregunta.id" :disabled="enviando || !!resultado">
+      <fieldset v-for="pregunta in preguntasMostradas" :key="pregunta.id" :disabled="enviando || !!resultado">
         <legend>{{ pregunta.enunciado }}</legend>
 
-        <div v-for="opcion in pregunta.opciones" :key="opcion.id">
+        <div v-for="(opcion, indice) in pregunta.opciones" :key="opcion.id">
           <label>
             <input v-model="respuestas[pregunta.id]" type="radio" :name="pregunta.id" :value="opcion.id" required />
-            {{ opcion.texto }}
+            {{ String.fromCharCode(65 + indice) }}. {{ opcion.texto }}
           </label>
         </div>
 
