@@ -569,6 +569,11 @@ async function guardarAsignacion(e) {
 
 async function confirmarEliminarEvaluacion(e) {
   const intentos = e.origen === 'supabase' ? await contarIntentos(e.id) : 0
+  if (intentos === null) {
+    mensajeError.value = true
+    mensaje.value = 'No se pudieron consultar los intentos. Reintenta antes de eliminar.'
+    return
+  }
   const aviso = intentos > 0
     ? `«${e.titulo}» ya tiene ${intentos} intento(s) de estudiantes: se borrarán también sus respuestas y notas.`
     : `Se eliminará «${e.titulo}» con sus asignaciones.`
@@ -596,9 +601,11 @@ async function abrirEdicionTipo(e) {
     intentado: false, guardando: false, bloqueado: false, mensaje: '', error: false
   }
   // Con estudiantes que ya rindieron, el tipo ya no se puede cambiar
-  if (e.origen === 'supabase' && (await contarIntentos(e.id)) > 0) {
+  const intentos = e.origen === 'supabase' ? await contarIntentos(e.id) : 0
+  if (edicion.value.id !== e.id) return
+  if (intentos === null || intentos > 0) {
     edicion.value.bloqueado = true
-    edicion.value.mensaje = 'Esta evaluación ya tiene intentos de estudiantes: el tipo no se puede cambiar.'
+    edicion.value.mensaje = intentos === null ? 'No se pudieron consultar los intentos. Reintenta antes de editar.' : 'Esta evaluación ya tiene intentos de estudiantes: el tipo no se puede cambiar.'
     edicion.value.error = true
   }
 }
@@ -863,6 +870,10 @@ onMounted(async () => {
     esProfesor: isProfesor.value
   })
   aulas.value = resAulas.data || []
+  if (!resAulas.success) {
+    mensajeError.value = true
+    mensaje.value = resAulas.error
+  }
   if (aulas.value.length) {
     // Al volver de crear un aula, queda elegida esa aula
     const aulaNueva = String(route.query.aula || '')

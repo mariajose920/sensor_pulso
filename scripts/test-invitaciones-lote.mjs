@@ -12,10 +12,24 @@ const marcar = (ok, texto) => {
 // --- Simulación de red (solo para el cliente → /api) y del transporte SMTP
 const llamadas = []
 let manejadorApi = null
+let usuarioInvitador = 'docente-real'
+let adminInvitador = false
+let mfaInvitador = true
+let codigoActivo = true
+process.env.VITE_SUPABASE_URL = 'https://supabase.prueba.invalid'
+process.env.VITE_SUPABASE_PUBLISHABLE_KEY = 'clave-publica-prueba'
 const fetchOriginal = globalThis.fetch
 globalThis.fetch = async (url, opciones = {}) => {
   llamadas.push({ url: String(url), opciones })
   if (String(url) === '/api/invitaciones/enviar') return manejadorApi(opciones)
+  const ruta = String(url)
+  let respuesta
+  if (ruta.includes('/auth/v1/user')) respuesta = { id: usuarioInvitador, email: 'docente@unach.cl' }
+  else if (ruta.includes('/rest/v1/aulas')) respuesta = { id: 'aula-real', nombre: 'Fisiología <b>2026</b>', profesor_id: 'docente-real', codigo_activo: codigoActivo }
+  else if (ruta.includes('/rest/v1/perfiles')) respuesta = { nombre: 'Profe' }
+  else if (ruta.includes('/rpc/es_admin')) respuesta = adminInvitador
+  else if (ruta.includes('/rpc/mfa_ok')) respuesta = mfaInvitador
+  if (respuesta !== undefined) return new Response(JSON.stringify(respuesta), { status: 200, headers: { 'Content-Type': 'application/json' } })
   throw new Error(`Llamada de red inesperada: ${url}`)
 }
 const json = (estado, cuerpo) => ({ ok: estado >= 200 && estado < 300, status: estado, json: async () => cuerpo })
@@ -39,7 +53,7 @@ const crearRespuesta = () => {
 }
 const crearPeticion = (cuerpo, ip = '10.0.0.1') => ({
   method: 'POST',
-  headers: { host: 'localhost:5173', origin: 'http://localhost:5173', 'x-forwarded-for': ip, 'content-type': 'application/json' },
+  headers: { authorization: 'Bearer token-prueba', host: 'localhost:5173', origin: 'http://localhost:5173', 'x-forwarded-for': ip, 'content-type': 'application/json' },
   socket: { remoteAddress: ip },
   body: JSON.stringify(cuerpo)
 })
@@ -64,7 +78,7 @@ await handler(crearPeticion({ ...base, correos }, '10.0.1.1'), res)
 let salida = res.json()
 marcar(res.statusCode === 200 && salida.ok && salida.enviados.length === 3 && salida.fallidos.length === 0 && salida.provider === 'gmail', 'Tres correos salen en una sola petición')
 marcar(enviadosSmtp.length === 3 && enviadosSmtp.every((m, i) => m.to === correos[i]), 'Cada estudiante recibe su propio correo, sin ver a los demás')
-marcar(enviadosSmtp.every((m) => m.from === '"Sensor Pulso UNACH" <sensorpulso@gmail.com>'), 'Todos salen desde sensorpulso@gmail.com')
+marcar(enviadosSmtp.every((m) => m.from === '"Sensor de Pulso UNACH" <sensorpulso@gmail.com>'), 'Todos salen desde sensorpulso@gmail.com')
 marcar(enviadosSmtp.every((m) => m.html.includes('K8M3X9P2') && m.subject.includes('K8M3X9P2')), 'Cada correo lleva el código del aula en mayúsculas')
 marcar(!enviadosSmtp[0].html.includes('<b>2026</b>') && enviadosSmtp[0].html.includes('&lt;b&gt;'), 'El nombre del aula va escapado en el correo (sin HTML inyectado)')
 marcar(salida.enviados.every((e) => e.id), 'Cada correo enviado devuelve el id del mensaje')
@@ -140,6 +154,8 @@ marcar(res.statusCode === 503 && /GMAIL_USER/.test(res.json().error) && /GMAIL_A
 process.env.GMAIL_USER = usuarioOriginal
 
 // 8. Cliente y servicio de aulas: una sola petición para toda la lista
+const { supabase } = await import('../src/services/supabase.js')
+supabase.auth.getSession = async () => ({ data: { session: { access_token: 'token-prueba' } } })
 const { enviarCorreosInvitacion } = await import('../src/services/emailService.js')
 const { enviarInvitacionesVarias, crearAula } = await import('../src/services/aulasService.js')
 manejadorApi = (opciones) => {
@@ -173,10 +189,23 @@ marcar(resultado.success && resultado.enviados.length === 2 && resultado.fallido
 marcar(llamadas.filter((l) => l.url === '/api/invitaciones/enviar').length === 1, 'Toda la lista viaja en una sola petición, no una por estudiante')
 marcar(progresos.length === 2 && progresos[1].hecho === 3, 'Informa el avance al terminar')
 resultado = await enviarInvitacionesVarias({ aulaId: aula.id, correos, profesorId: 'otro', esAdmin: false })
-marcar(!resultado.success && /permiso/.test(resultado.error) && resultado.fallidos.length === 3, 'Sin ser el dueño del aula no se envía nada')
+marcar(!resultado.success && /permiso|autorizado/.test(resultado.error) && resultado.fallidos.length === 3, 'Sin ser el dueño del aula no se envía nada')
 resultado = await enviarInvitacionesVarias({ aulaId: aula.id, correos: ['uno@alu.unach.cl', 'x@gmail.com'], profesorId: 'prof-lote', esAdmin: false })
 marcar(!resultado.success && /x@gmail\.com/.test(resultado.error), 'Si algún correo no es de estudiante, no se envía y se indica cuál')
 
+// Autorización real del endpoint (Auth y base simulados, sin SMTP real).
+for (const escenario of ['sin sesión', 'otro profesor', 'sin MFA', 'código desactivado', 'administrador']) {
+  usuarioInvitador = escenario === 'otro profesor' || escenario === 'administrador' ? 'otra-persona' : 'docente-real'
+  adminInvitador = escenario === 'administrador'
+  mfaInvitador = escenario !== 'sin MFA'
+  codigoActivo = escenario !== 'código desactivado'
+  const req = crearPeticion({ ...base, correos: [correos[0]] }, '10.7.0.' + (['sin sesión', 'otro profesor', 'sin MFA', 'código desactivado', 'administrador'].indexOf(escenario) + 1))
+  if (escenario === 'sin sesión') delete req.headers.authorization
+  enviadosSmtp.length = 0
+  res = crearRespuesta()
+  await handler(req, res)
+  marcar(escenario === 'administrador' ? res.statusCode === 200 && enviadosSmtp.length === 1 : [401, 403].includes(res.statusCode) && enviadosSmtp.length === 0, 'Autorización: ' + escenario)
+}
 // 9. Ya no queda nada de Resend en el código que envía
 const archivos = ['../api/invitaciones/enviar.js', '../api/_lib/correo.js', '../src/services/emailService.js', '../src/services/aulasService.js', '../src/views/AulasView.vue']
 marcar(archivos.every((a) => !/resend/i.test(readFileSync(new URL(a, import.meta.url), 'utf8'))), 'El código de envío ya no menciona Resend')

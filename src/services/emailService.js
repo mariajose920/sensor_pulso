@@ -1,3 +1,4 @@
+import { supabase } from './supabase.js'
 import { validarCorreoInstitucional } from '../utils/validators.js'
 
 /**
@@ -30,9 +31,13 @@ export async function enviarCorreoInvitacion({ correo, codigo, aulaNombre, profe
 
   // 2. Intentar envío a través del endpoint serverless /api/invitaciones/enviar
   try {
+    const { data: sesion, error } = await supabase.auth.getSession()
+    if (error || !sesion?.session?.access_token) throw new Error('Inicia sesión para enviar invitaciones.')
+    const token = sesion.session.access_token
     const respuesta = await fetch('/api/invitaciones/enviar', {
       method: 'POST',
       headers: {
+        Authorization: `Bearer ${token}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify(payload)
@@ -91,9 +96,12 @@ export async function enviarCorreosInvitacion({ correos, codigo, aulaNombre, pro
   const fallarTodos = (error) => ({ success: false, enviados: [], fallidos: lista.map((correo) => ({ correo, error })), error })
 
   try {
+    const { data: sesion, error } = await supabase.auth.getSession()
+    if (error || !sesion?.session?.access_token) throw new Error('Inicia sesión para enviar invitaciones.')
+    const token = sesion.session.access_token
     const respuesta = await fetch('/api/invitaciones/enviar', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({
         correos: lista,
         codigo: String(codigo).trim().toUpperCase(),

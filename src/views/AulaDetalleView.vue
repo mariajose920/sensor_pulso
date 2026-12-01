@@ -139,7 +139,12 @@
           </div>
         </div>
 
-        <div v-if="estudiantes.length === 0" class="empty-state card">
+        <div v-if="cargandoListaEstudiantes" class="empty-state" role="status">Cargando estudiantes...</div>
+        <div v-else-if="errorListaEstudiantes" class="alert alert-error" role="alert">
+          No se pudieron cargar los estudiantes: {{ errorListaEstudiantes }}
+          <button type="button" class="btn btn-secondary" @click="cargarEstudiantes">Reintentar</button>
+        </div>
+        <div v-else-if="estudiantes.length === 0" class="empty-state card">
           <p>Aún no hay estudiantes inscritos en esta aula.</p>
           <small>Comparte el código <strong>{{ aula.codigo }}</strong> o envíales una invitación por correo.</small>
           <div class="mt-3">
@@ -1082,7 +1087,12 @@
           Marca los estudiantes del aula que pertenecerán a esta sección:
         </p>
 
-        <div v-if="estudiantes.length === 0" class="empty-state">
+        <div v-if="cargandoListaEstudiantes" class="empty-state" role="status">Cargando estudiantes...</div>
+        <div v-else-if="errorListaEstudiantes" class="alert alert-error" role="alert">
+          No se pudieron cargar los estudiantes: {{ errorListaEstudiantes }}
+          <button type="button" class="btn btn-secondary" @click="cargarEstudiantes">Reintentar</button>
+        </div>
+        <div v-else-if="estudiantes.length === 0" class="empty-state">
           No hay estudiantes inscritos en el aula todavía. Invítalos primero para poder asignarlos a este curso.
         </div>
 
@@ -1106,7 +1116,7 @@
 
         <div class="modal-actions mt-3">
           <button type="button" @click="modalAsignarAbierto = false" class="btn btn-secondary">Cancelar</button>
-          <button @click="guardarAsignacionEstudiantes" class="btn btn-primary" :disabled="guardandoAsignacion">
+          <button @click="guardarAsignacionEstudiantes" class="btn btn-primary" :disabled="guardandoAsignacion || cargandoListaEstudiantes || !!errorListaEstudiantes">
             {{ guardandoAsignacion ? 'Guardando...' : 'Guardar Asignaciones' }}
           </button>
         </div>
@@ -1360,6 +1370,8 @@ const tabActiva = ref('estudiantes') // 'estudiantes' | 'cursos' | 'evaluaciones
 const copiado = ref(false)
 
 const estudiantes = ref([])
+const cargandoListaEstudiantes = ref(false)
+const errorListaEstudiantes = ref('')
 const cursos = ref([])
 const evaluaciones = ref([])
 const feedbackMensaje = ref('')
@@ -1498,6 +1510,17 @@ const formatearFecha = (fecha) => {
   }
 }
 
+const cargarEstudiantes = async () => {
+  cargandoListaEstudiantes.value = true
+  errorListaEstudiantes.value = ''
+  estudiantes.value = []
+  const res = await obtenerEstudiantesAula(aulaId)
+  estudiantes.value = res.data || []
+  if (!res.success) errorListaEstudiantes.value = res.error
+  cargandoListaEstudiantes.value = false
+  return res
+}
+
 const cargarDatos = async () => {
   cargando.value = true
   errorAcceso.value = ''
@@ -1523,7 +1546,7 @@ const cargarDatos = async () => {
   // 2. Criterio de aceptación RF103: Las 3 pestañas muestran datos reales
   try {
     const [resEst, resCur, resEv] = await Promise.all([
-      obtenerEstudiantesAula(aulaId),
+      cargarEstudiantes(),
       obtenerCursosAula(aulaId),
       obtenerEvaluacionesAula(aulaId)
     ])
@@ -1531,7 +1554,8 @@ const cargarDatos = async () => {
     estudiantes.value = resEst.data || []
     cursos.value = resCur.data || []
     evaluaciones.value = resEv.data || []
-    if (!resEv.success) mostrarFeedback(false, resEv.error)
+    const fallido = [resEst, resCur, resEv].find(res => !res.success)
+    if (fallido) mostrarFeedback(false, fallido.error)
   } catch (err) {
     console.error('Error cargando pestañas del aula:', err)
   } finally {
@@ -1616,8 +1640,7 @@ const alEnviarInvitaciones = async (res) => {
     errorInvitacionModal.value = ''
     if (res.todoEnviado) modalInvitarAbierto.value = false
     // Recargar estudiantes
-    const resEst = await obtenerEstudiantesAula(aulaId)
-    estudiantes.value = resEst.data || []
+    await cargarEstudiantes()
   } else {
     errorInvitacionModal.value = res.error
   }
@@ -1696,13 +1719,15 @@ const confirmarEliminarCurso = async (curso) => {
   }
 }
 
-const abrirModalAsignarEstudiantes = (curso) => {
+const abrirModalAsignarEstudiantes = async (curso) => {
   cursoSeleccionado.value = curso
   estudiantesSeleccionados.value = [...(curso.estudiantes_ids || [])]
   modalAsignarAbierto.value = true
+  await cargarEstudiantes()
 }
 
 const guardarAsignacionEstudiantes = async () => {
+  if (guardandoAsignacion.value || cargandoListaEstudiantes.value || errorListaEstudiantes.value) return
   guardandoAsignacion.value = true
   const res = await actualizarEstudiantesCurso({
     cursoId: cursoSeleccionado.value.id,
@@ -1856,6 +1881,10 @@ const eliminandoEvaluacionId = ref('')
 
 const confirmarEliminarEvaluacionAsignada = async (ev) => {
   const intentos = await contarIntentos(ev.id)
+  if (intentos === null) {
+    mostrarFeedback(false, 'No se pudieron consultar los intentos. Reintenta antes de eliminar.')
+    return
+  }
   const aviso = intentos > 0
     ? `«${ev.titulo}» ya tiene ${intentos} intento(s) de estudiantes: se borrarán también sus respuestas y notas.`
     : `Se eliminará «${ev.titulo}» y su asignación.`
