@@ -1,5 +1,7 @@
 import { supabase } from './supabase.js'
 
+const esRemoto = id => /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(String(id))
+
 const STORAGE_BANCO = 'sensor_pulso_banco_preguntas_locales'
 const STORAGE_PERMISOS_PROF = 'sensor_pulso_permisos_profesores_locales'
 
@@ -160,6 +162,7 @@ export async function verificarPermisoCompartirBanco({ usuarioId, esAdmin = fals
     if (!error && data) return !!data.compartir_banco
   } catch (_) {}
 
+  if (esRemoto(usuarioId)) return false
   if (typeof window !== 'undefined' && window.localStorage) {
     try {
       const permisos = JSON.parse(localStorage.getItem(STORAGE_PERMISOS_PROF) || '{}')
@@ -175,30 +178,35 @@ export async function verificarPermisoCompartirBanco({ usuarioId, esAdmin = fals
  * RF108: Listar preguntas del banco (personal del docente y/o compartidas aprobadas).
  */
 export async function listarBancoPreguntas({ usuarioId, alcance = 'ambos', etiqueta = '' } = {}) {
-  const etiquetaNorm = (etiqueta || '').trim().toLowerCase()
-  const conSesion = await tieneSesionSupabaseReal()
+  try {
+    const etiquetaNorm = (etiqueta || '').trim().toLowerCase()
+    const conSesion = esRemoto(usuarioId) || await tieneSesionSupabaseReal()
 
-  if (conSesion) {
-    const { data, error } = await supabase
-      .from('preguntas')
-      .select('*, perfiles:autor_id(nombre), preguntas_claves(correcta, explicacion)')
-      .is('leccion_id', null)
-      .order('creado_en', { ascending: false })
+    if (conSesion) {
+      const { data, error } = await supabase
+        .from('preguntas')
+        .select('*, perfiles:autor_id(nombre), preguntas_claves(correcta, explicacion)')
+        .is('leccion_id', null)
+        .order('creado_en', { ascending: false })
 
-    if (error) {
-      return { success: false, origen: 'supabase', error: error.message, data: [] }
+      if (error) {
+        return { success: false, origen: 'supabase', error: error.message, data: [] }
+      }
+
+      const remotas = (data || [])
+        .map(mapearPreguntaSupabase)
+        .filter(p => cumpleFiltrosBanco(p, { usuarioId, alcance, etiquetaNorm }))
+      return { success: true, origen: 'supabase', data: remotas }
     }
 
-    const remotas = (data || [])
-      .map(mapearPreguntaSupabase)
+    const locales = cargarBancoLocal()
+      .map(p => ({ ...p, origen: 'local' }))
       .filter(p => cumpleFiltrosBanco(p, { usuarioId, alcance, etiquetaNorm }))
-    return { success: true, origen: 'supabase', data: remotas }
-  }
+    return { success: true, origen: 'local', data: locales }
 
-  const locales = cargarBancoLocal()
-    .map(p => ({ ...p, origen: 'local' }))
-    .filter(p => cumpleFiltrosBanco(p, { usuarioId, alcance, etiquetaNorm }))
-  return { success: true, origen: 'local', data: locales }
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
+  }
 }
 
 /**
@@ -218,160 +226,176 @@ export async function crearPreguntaBanco({
   puedeGestionar = true,
   puedeCompartir = true
 }) {
-  if (!puedeGestionar) {
-    return { success: false, error: 'Solo profesores o administradores pueden crear preguntas en el banco.' }
-  }
-  if (!enunciado || !enunciado.trim()) {
-    return { success: false, error: 'El enunciado de la pregunta es obligatorio.' }
-  }
-  if (compartida && !puedeCompartir) {
-    return { success: false, error: 'No cuentas con permiso para compartir preguntas en el banco común (RF98).' }
-  }
-
-  const opcionesLimpias =
-    tipo === 'opcion_multiple'
-      ? (Array.isArray(opciones) && opciones.length > 0
-          ? opciones.filter(o => o && String(o.texto || '').trim())
-          : [])
-      : null
-
-  if (tipo === 'opcion_multiple' && (!opcionesLimpias || opcionesLimpias.length < 2)) {
-    return { success: false, error: 'Las preguntas de opción múltiple requieren al menos 2 alternativas.' }
-  }
-
-  const tagsLimpias = normalizarEtiquetas(etiquetas)
-  const puntajeNum = Math.max(1, Number(puntaje) || 10)
-  const revision = compartida ? 'aprobada' : 'no_solicitada'
-
-  const payload = {
-    autor_id: autorId,
-    enunciado: enunciado.trim(),
-    tipo,
-    opciones: opcionesLimpias,
-    puntaje: puntajeNum,
-    etiquetas: tagsLimpias,
-    compartida: !!compartida,
-    revision_global: revision
-  }
-
-  const conSesion = await tieneSesionSupabaseReal()
-  if (conSesion) {
-    const { data, error } = await supabase.from('preguntas').insert(payload).select().single()
-    if (error || !data) {
-      return {
-        success: false,
-        origen: 'supabase',
-        error: error?.message || 'No se pudo guardar la pregunta en Supabase.'
-      }
+  try {
+    if (!puedeGestionar) {
+      return { success: false, error: 'Solo profesores o administradores pueden crear preguntas en el banco.' }
+    }
+    if (!enunciado || !enunciado.trim()) {
+      return { success: false, error: 'El enunciado de la pregunta es obligatorio.' }
+    }
+    if (compartida && !puedeCompartir) {
+      return { success: false, error: 'No cuentas con permiso para compartir preguntas en el banco común (RF98).' }
     }
 
-    if (tipo !== 'abierta' && respuestaCorrecta !== null && respuestaCorrecta !== undefined && respuestaCorrecta !== '') {
-      const { error: errClave } = await supabase.from('preguntas_claves').upsert({
-        pregunta_id: data.id,
-        correcta: respuestaCorrecta,
-        explicacion: (explicacion || '').trim() || null
-      })
-      if (errClave) {
+    const opcionesLimpias =
+      tipo === 'opcion_multiple'
+        ? (Array.isArray(opciones) && opciones.length > 0
+            ? opciones.filter(o => o && String(o.texto || '').trim())
+            : [])
+        : null
+
+    if (tipo === 'opcion_multiple' && (!opcionesLimpias || opcionesLimpias.length < 2)) {
+      return { success: false, error: 'Las preguntas de opción múltiple requieren al menos 2 alternativas.' }
+    }
+
+    const tagsLimpias = normalizarEtiquetas(etiquetas)
+    const puntajeNum = Math.max(1, Number(puntaje) || 10)
+    const revision = compartida ? 'aprobada' : 'no_solicitada'
+
+    const payload = {
+      autor_id: autorId,
+      enunciado: enunciado.trim(),
+      tipo,
+      opciones: opcionesLimpias,
+      puntaje: puntajeNum,
+      etiquetas: tagsLimpias,
+      compartida: !!compartida,
+      revision_global: revision
+    }
+
+    const conSesion = esRemoto(autorId) || await tieneSesionSupabaseReal()
+    if (conSesion) {
+      const { data, error } = await supabase.from('preguntas').insert(payload).select().single()
+      if (error || !data) {
         return {
           success: false,
           origen: 'supabase',
-          error: `Pregunta creada, pero falló guardar la respuesta clave: ${errClave.message}`
+          error: error?.message || 'No se pudo guardar la pregunta en Supabase.'
+        }
+      }
+
+      if (tipo !== 'abierta' && respuestaCorrecta !== null && respuestaCorrecta !== undefined && respuestaCorrecta !== '') {
+        const { error: errClave } = await supabase.from('preguntas_claves').upsert({
+          pregunta_id: data.id,
+          correcta: respuestaCorrecta,
+          explicacion: (explicacion || '').trim() || null
+        })
+        if (errClave) {
+          return {
+            success: false,
+            origen: 'supabase',
+            error: `Pregunta creada, pero falló guardar la respuesta clave: ${errClave.message}`
+          }
+        }
+      }
+
+      return {
+        success: true,
+        origen: 'supabase',
+        data: {
+          ...data,
+          autor_nombre: autorNombre,
+          respuesta_correcta: respuestaCorrecta,
+          explicacion: (explicacion || '').trim(),
+          origen: 'supabase'
         }
       }
     }
 
-    return {
-      success: true,
-      origen: 'supabase',
-      data: {
-        ...data,
-        autor_nombre: autorNombre,
-        respuesta_correcta: respuestaCorrecta,
-        explicacion: (explicacion || '').trim(),
-        origen: 'supabase'
-      }
+    const local = {
+      ...payload,
+      id: `banco-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      autor_nombre: autorNombre,
+      respuesta_correcta: respuestaCorrecta,
+      explicacion: (explicacion || '').trim(),
+      creado_en: new Date().toISOString(),
+      origen: 'local'
     }
-  }
+    const actual = cargarBancoLocal()
+    guardarBancoLocal([local, ...actual])
+    return { success: true, origen: 'local', data: local }
 
-  const local = {
-    ...payload,
-    id: `banco-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    autor_nombre: autorNombre,
-    respuesta_correcta: respuestaCorrecta,
-    explicacion: (explicacion || '').trim(),
-    creado_en: new Date().toISOString(),
-    origen: 'local'
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
   }
-  const actual = cargarBancoLocal()
-  guardarBancoLocal([local, ...actual])
-  return { success: true, origen: 'local', data: local }
 }
 
 /**
  * RF108: Cambiar estado compartido/privado de una pregunta propia del banco.
  */
 export async function actualizarCompartirPregunta({ preguntaId, compartida, autorId, esAdmin = false, puedeCompartir = true }) {
-  if (compartida && !puedeCompartir && !esAdmin) {
-    return { success: false, error: 'No tienes permiso para compartir en el banco común.' }
-  }
-  const revision = compartida ? 'aprobada' : 'no_solicitada'
-  const conSesion = await tieneSesionSupabaseReal()
-
-  if (conSesion) {
-    let query = supabase
-      .from('preguntas')
-      .update({ compartida: !!compartida, revision_global: revision })
-      .eq('id', preguntaId)
-    if (!esAdmin && autorId) query = query.eq('autor_id', autorId)
-    const { data, error } = await query.select().single()
-    if (error || !data) {
-      return {
-        success: false,
-        origen: 'supabase',
-        error: error?.message || 'No se pudo actualizar el estado en Supabase.'
-      }
+  try {
+    if (compartida && !puedeCompartir && !esAdmin) {
+      return { success: false, error: 'No tienes permiso para compartir en el banco común.' }
     }
-    return { success: true, origen: 'supabase', data: { ...data, origen: 'supabase' } }
-  }
+    const revision = compartida ? 'aprobada' : 'no_solicitada'
+    const conSesion = esRemoto(preguntaId) || await tieneSesionSupabaseReal()
 
-  const actual = cargarBancoLocal()
-  const idx = actual.findIndex(p => p.id === preguntaId && (esAdmin || p.autor_id === autorId))
-  if (idx === -1) {
-    return { success: false, error: 'No se encontró la pregunta o no tienes permiso para editarla.' }
+    if (conSesion) {
+      let query = supabase
+        .from('preguntas')
+        .update({ compartida: !!compartida, revision_global: revision })
+        .eq('id', preguntaId)
+      if (!esAdmin && autorId) query = query.eq('autor_id', autorId)
+      const { data, error } = await query.select().single()
+      if (error || !data) {
+        return {
+          success: false,
+          origen: 'supabase',
+          error: error?.message || 'No se pudo actualizar el estado en Supabase.'
+        }
+      }
+      return { success: true, origen: 'supabase', data: { ...data, origen: 'supabase' } }
+    }
+
+    const actual = cargarBancoLocal()
+    const idx = actual.findIndex(p => p.id === preguntaId && (esAdmin || p.autor_id === autorId))
+    if (idx === -1) {
+      return { success: false, error: 'No se encontró la pregunta o no tienes permiso para editarla.' }
+    }
+    actual[idx] = { ...actual[idx], compartida: !!compartida, revision_global: revision }
+    guardarBancoLocal(actual)
+    return { success: true, origen: 'local', data: actual[idx] }
+
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
   }
-  actual[idx] = { ...actual[idx], compartida: !!compartida, revision_global: revision }
-  guardarBancoLocal(actual)
-  return { success: true, origen: 'local', data: actual[idx] }
 }
 
 /**
  * RF108: Eliminar una pregunta del banco (solo autor o administrador).
  */
 export async function eliminarPreguntaBanco({ preguntaId, autorId, esAdmin = false }) {
-  const conSesion = await tieneSesionSupabaseReal()
+  try {
+    const conSesion = esRemoto(preguntaId) || await tieneSesionSupabaseReal()
 
-  if (conSesion) {
-    let query = supabase.from('preguntas').delete().eq('id', preguntaId)
-    if (!esAdmin && autorId) query = query.eq('autor_id', autorId)
-    const { error } = await query
-    if (error) {
-      if (error.code === '23503') {
-        return {
-          success: false,
-          origen: 'supabase',
-          error: 'Esta pregunta ya está vinculada a una evaluación y no puede eliminarse.'
+    if (conSesion) {
+      let query = supabase.from('preguntas').delete().eq('id', preguntaId)
+      if (!esAdmin && autorId) query = query.eq('autor_id', autorId)
+      const { data, error } = await query.select('id')
+      if (error) {
+        if (error.code === '23503') {
+          return {
+            success: false,
+            origen: 'supabase',
+            error: 'Esta pregunta ya está vinculada a una evaluación y no puede eliminarse.'
+          }
         }
+        return { success: false, origen: 'supabase', error: error.message }
       }
-      return { success: false, origen: 'supabase', error: error.message }
+      if (!data?.length) return { success: false, error: 'No se eliminó la pregunta: no existe o no tienes permiso.' }
+      return { success: true, origen: 'supabase' }
     }
-    return { success: true, origen: 'supabase' }
-  }
 
-  const actual = cargarBancoLocal()
-  const existe = actual.some(p => p.id === preguntaId && (esAdmin || p.autor_id === autorId))
-  if (!existe) return { success: false, error: 'No puedes eliminar esta pregunta.' }
-  guardarBancoLocal(actual.filter(p => p.id !== preguntaId))
-  return { success: true, origen: 'local' }
+    const actual = cargarBancoLocal()
+    const existe = actual.some(p => p.id === preguntaId && (esAdmin || p.autor_id === autorId))
+    if (!existe) return { success: false, error: 'No puedes eliminar esta pregunta.' }
+    guardarBancoLocal(actual.filter(p => p.id !== preguntaId))
+    return { success: true, origen: 'local' }
+
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
+  }
 }
 
 /**
@@ -386,75 +410,81 @@ export async function seleccionarPreguntasAlAzar({
   evaluacionId = null,
   preguntasDisponibles = null
 }) {
-  const n = Math.max(1, parseInt(cantidad, 10) || 1)
-  const excluidas = new Set(excluirIds || [])
-  const conSesion = !Array.isArray(preguntasDisponibles) && await tieneSesionSupabaseReal()
+  try {
+    const n = Math.max(1, parseInt(cantidad, 10) || 1)
+    const excluidas = new Set(excluirIds || [])
+    const conSesion = !Array.isArray(preguntasDisponibles) && (esRemoto(usuarioId) || esRemoto(evaluacionId) || await tieneSesionSupabaseReal())
 
-  // Si la evaluación ya existe en Supabase (UUID), invocar el RPC oficial del servidor
-  if (evaluacionId && /^[0-9a-f-]{36}$/i.test(String(evaluacionId)) && conSesion) {
-    const tags = etiqueta?.trim() ? normalizarEtiquetas(etiqueta) : null
-    const { data, error } = await supabase.rpc('armar_preguntas_aleatorias', {
-      p_eval: evaluacionId,
-      p_cantidad: n,
-      p_etiquetas: tags,
-      p_origen: alcance
-    })
-    if (error) {
-      return { success: false, origen: 'supabase', error: error.message }
+    // Si la evaluación ya existe en Supabase (UUID), invocar el RPC oficial del servidor
+    if (evaluacionId && /^[0-9a-f-]{36}$/i.test(String(evaluacionId)) && conSesion) {
+      const tags = etiqueta?.trim() ? normalizarEtiquetas(etiqueta) : null
+      const { data, error } = await supabase.rpc('armar_preguntas_aleatorias', {
+        p_eval: evaluacionId,
+        p_cantidad: n,
+        p_etiquetas: tags,
+        p_origen: alcance
+      })
+      if (error) {
+        return { success: false, origen: 'supabase', error: error.message }
+      }
+      return { success: true, origen: 'supabase', insertadas: data || 0, data: [] }
     }
-    return { success: true, origen: 'supabase', insertadas: data || 0, data: [] }
-  }
 
-  if (conSesion) {
-    const tags = etiqueta?.trim() ? normalizarEtiquetas(etiqueta) : null
-    const uuidsExcluir = [...excluidas].filter(id => /^[0-9a-f-]{36}$/i.test(String(id)))
-    const { data, error } = await supabase.rpc('seleccionar_preguntas_banco_azar', {
-      p_cantidad: n,
-      p_origen: alcance,
-      p_etiquetas: tags,
-      p_excluir: uuidsExcluir
-    })
-    if (error) {
-      return { success: false, origen: 'supabase', error: error.message }
-    }
-    if (!Array.isArray(data) || data.length === 0) {
+    if (conSesion) {
+      const tags = etiqueta?.trim() ? normalizarEtiquetas(etiqueta) : null
+      const uuidsExcluir = [...excluidas].filter(id => /^[0-9a-f-]{36}$/i.test(String(id)))
+      const { data, error } = await supabase.rpc('seleccionar_preguntas_banco_azar', {
+        p_cantidad: n,
+        p_origen: alcance,
+        p_etiquetas: tags,
+        p_excluir: uuidsExcluir
+      })
+      if (error) {
+        return { success: false, origen: 'supabase', error: error.message }
+      }
+      if (!Array.isArray(data) || data.length === 0) {
+        return {
+          success: false,
+          origen: 'supabase',
+          error: 'No hay preguntas disponibles en Supabase con esos filtros (o ya están todas agregadas).'
+        }
+      }
       return {
-        success: false,
+        success: true,
         origen: 'supabase',
-        error: 'No hay preguntas disponibles en Supabase con esos filtros (o ya están todas agregadas).'
+        data: data.map(p => ({ ...p, origen: 'supabase' }))
       }
     }
+
+    let candidatas = Array.isArray(preguntasDisponibles) ? [...preguntasDisponibles] : null
+    if (!candidatas) {
+      const resLista = await listarBancoPreguntas({ usuarioId, alcance, etiqueta })
+      if (!resLista.success) return resLista
+      candidatas = resLista.data || []
+    } else {
+      const etiquetaNorm = (etiqueta || '').trim().toLowerCase()
+      candidatas = candidatas.filter(p => cumpleFiltrosBanco(p, { usuarioId, alcance, etiquetaNorm }))
+    }
+
+    const elegibles = candidatas.filter(p => !excluidas.has(p.id))
+    if (elegibles.length === 0) {
+      return { success: false, error: 'No hay preguntas disponibles en el banco con esos filtros (o ya están todas agregadas).' }
+    }
+
+    // Mezcla Fisher-Yates sin repetidos
+    const copia = [...elegibles]
+    for (let i = copia.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1))
+      ;[copia[i], copia[j]] = [copia[j], copia[i]]
+    }
+
     return {
       success: true,
-      origen: 'supabase',
-      data: data.map(p => ({ ...p, origen: 'supabase' }))
+      origen: 'local',
+      data: copia.slice(0, Math.min(n, copia.length))
     }
-  }
 
-  let candidatas = Array.isArray(preguntasDisponibles) ? [...preguntasDisponibles] : null
-  if (!candidatas) {
-    const resLista = await listarBancoPreguntas({ usuarioId, alcance, etiqueta })
-    candidatas = resLista.data || []
-  } else {
-    const etiquetaNorm = (etiqueta || '').trim().toLowerCase()
-    candidatas = candidatas.filter(p => cumpleFiltrosBanco(p, { usuarioId, alcance, etiquetaNorm }))
-  }
-
-  const elegibles = candidatas.filter(p => !excluidas.has(p.id))
-  if (elegibles.length === 0) {
-    return { success: false, error: 'No hay preguntas disponibles en el banco con esos filtros (o ya están todas agregadas).' }
-  }
-
-  // Mezcla Fisher-Yates sin repetidos
-  const copia = [...elegibles]
-  for (let i = copia.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1))
-    ;[copia[i], copia[j]] = [copia[j], copia[i]]
-  }
-
-  return {
-    success: true,
-    origen: 'local',
-    data: copia.slice(0, Math.min(n, copia.length))
+  } catch (error) {
+    return { success: false, error: error.message || "No se pudo completar la operación.", data: [] }
   }
 }

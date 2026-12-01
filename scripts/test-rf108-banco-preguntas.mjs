@@ -17,8 +17,8 @@ const lee = (ruta) => readFileSync(new URL(ruta, import.meta.url), 'utf8')
 
 console.log('\n--- Pruebas de RF108: Banco de Preguntas Personal, Compartido y Al Azar ---')
 
-const profeA = '11111111-1111-1111-1111-111111111111'
-const profeB = '22222222-2222-2222-2222-222222222222'
+const profeA = 'profesor-demo-a'
+const profeB = 'profesor-demo-b'
 
 // 1. Crear pregunta personal (solo la ve el autor)
 const pPersonal = await crearPreguntaBanco({

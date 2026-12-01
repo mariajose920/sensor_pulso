@@ -14,12 +14,12 @@ import {
 import { obtenerPermisosProfesor } from '../services/adminService'
 
 // Estado reactivo global
-const user = ref(JSON.parse(localStorage.getItem('sensor_user') || 'null'))
-const profile = ref(JSON.parse(localStorage.getItem('sensor_profile') || 'null'))
+const user = ref(null)
+const profile = ref(null)
 const session = ref(null)
-const loading = ref(false)
+const loading = ref(true)
 const authError = ref(null)
-const permisosProfesor = ref(JSON.parse(localStorage.getItem('sensor_profesor_permisos') || 'null'))
+const permisosProfesor = ref(null)
 const permisosProfesorCargados = ref(false)
 const permisoConsultado = ref(true)
 
@@ -84,6 +84,8 @@ async function validarYAplicarSesion(currentSession) {
 
 async function cargarPerfilDesdeBD(userId, nombreFallback = '') {
   if (!userId) return
+  profile.value = null
+  permisosProfesor.value = null
   try {
     const { data, error } = await supabase
       .from('perfiles')
@@ -91,6 +93,7 @@ async function cargarPerfilDesdeBD(userId, nombreFallback = '') {
       .eq('id', userId)
       .maybeSingle()
 
+    if (user.value?.id !== userId) return
     if (!error && data) {
       if (!data.nombre?.trim() && nombreFallback) {
         data.nombre = nombreFallback
@@ -108,7 +111,7 @@ async function cargarPerfilDesdeBD(userId, nombreFallback = '') {
 }
 
 // Inicializar sesión y escuchar redirección de Google OAuth
-supabase.auth.getSession().then(async ({ data }) => {
+export const authReady = supabase.auth.getSession().then(async ({ data }) => {
   if (data?.session?.user) {
     await validarYAplicarSesion(data.session)
   } else if (user.value?.id && profile.value?.rol === ROLES.PROFESOR && !profile.value?.es_admin) {
@@ -120,27 +123,18 @@ supabase.auth.getSession().then(async ({ data }) => {
 
 let omitirLimpiezaSignOut = false
 
-supabase.auth.onAuthStateChange(async (event, currentSession) => {
+supabase.auth.onAuthStateChange((event, currentSession) => {
+  // Salir del bloqueo interno de Auth antes de consultar perfiles o permisos.
+  setTimeout(() => {
+    aplicarCambioAuth(event, currentSession).catch(error => { authError.value = error.message })
+  }, 0)
+})
+
+async function aplicarCambioAuth(event, currentSession) {
   if (currentSession?.user) {
     const valido = await validarYAplicarSesion(currentSession)
     if (!valido) return
 
-    if (!profile.value) {
-      const correo = (currentSession.user.email || '').toLowerCase()
-      const esProfesor = correo.endsWith('@unach.cl') && !correo.includes('@alu.')
-      const nombre = extraerNombreGoogle(currentSession.user) || correo.split('@')[0]
-      profile.value = {
-        id: currentSession.user.id,
-        correo,
-        nombre,
-        rol: esProfesor ? ROLES.PROFESOR : ROLES.USUARIO,
-        es_admin: false
-      }
-      localStorage.setItem('sensor_profile', JSON.stringify(profile.value))
-      if (esProfesor) {
-        await cargarPermisosProfesorActual(currentSession.user.id)
-      }
-    }
   } else if (event === 'SIGNED_OUT' && !omitirLimpiezaSignOut) {
     session.value = null
     user.value = null
@@ -151,7 +145,7 @@ supabase.auth.onAuthStateChange(async (event, currentSession) => {
     localStorage.removeItem('sensor_profile')
     localStorage.removeItem('sensor_profesor_permisos')
   }
-})
+}
 
 export function useAuth() {
   const isAuthenticated = computed(() => !!user.value)
@@ -161,9 +155,9 @@ export function useAuth() {
     return profile.value?.nombre?.trim() || extraerNombreGoogle(user.value) || 'Usuario'
   })
 
-  // user_metadata lo escribe la propia persona al registrarse: sirve de respaldo para «profesor/usuario», nunca para «admin»
+  // Los roles se obtienen del perfil consultado en la base de datos.
   const currentUserRole = computed(() => {
-    const rol = profile.value?.rol || user.value?.user_metadata?.rol || ROLES.USUARIO
+    const rol = profile.value?.rol || ROLES.USUARIO
     return rol === 'admin' && !profile.value?.es_admin ? ROLES.USUARIO : rol
   })
   const isAdmin = computed(() => !!profile.value?.es_admin)
@@ -256,6 +250,7 @@ export function useAuth() {
   }
 
   const loginGoogleDemo = async (tipoCuenta = 'admin') => {
+    if (!import.meta.env?.DEV) return { success: false, error: 'Las cuentas de demostración solo están disponibles en desarrollo local.' }
     loading.value = true
     authError.value = null
     const cuenta = CUENTAS_PRUEBA[tipoCuenta] || CUENTAS_PRUEBA.admin
@@ -343,57 +338,6 @@ export function useAuth() {
       }
     }
 
-    // 2. Detección del Administrador Inicial (RF44) con sesión real en Supabase
-    if (email === PRIMER_ADMIN.email && password === PRIMER_ADMIN.password) {
-      // Intentar autenticación real en Supabase para obtener JWT y permisos RLS en la base de datos
-      try {
-        const { data, error } = await supabase.auth.signInWithPassword({ email, password })
-        if (!error && data?.user) {
-          await registrarIntentoLogin({ correo: email, exitoso: true })
-          user.value = data.user
-          session.value = data.session
-          localStorage.setItem('sensor_user', JSON.stringify(data.user))
-          await cargarPerfilDesdeBD(data.user.id)
-          if (!profile.value) {
-            profile.value = {
-              id: data.user.id,
-              correo: email,
-              nombre: PRIMER_ADMIN.nombreCompleto,
-              rol: 'profesor',
-              es_admin: true
-            }
-            localStorage.setItem('sensor_profile', JSON.stringify(profile.value))
-          } else {
-            profile.value.es_admin = true
-          }
-          loading.value = false
-          return { success: true, data }
-        }
-      } catch (_) {}
-
-      // Respaldo local seguro si Supabase está offline
-      await registrarIntentoLogin({ correo: email, exitoso: true })
-      const adminUser = {
-        id: '00000000-0000-0000-0000-000000000001',
-        email: PRIMER_ADMIN.email,
-        user_metadata: { nombre_completo: PRIMER_ADMIN.nombreCompleto, rol: 'admin' }
-      }
-      const adminProfile = {
-        id: '00000000-0000-0000-0000-000000000001',
-        correo: PRIMER_ADMIN.email,
-        nombre: PRIMER_ADMIN.nombreCompleto,
-        rol: 'profesor',
-        es_admin: true
-      }
-      user.value = adminUser
-      profile.value = adminProfile
-      session.value = { user: adminUser }
-      localStorage.setItem('sensor_user', JSON.stringify(adminUser))
-      localStorage.setItem('sensor_profile', JSON.stringify(adminProfile))
-      loading.value = false
-      return { success: true }
-    }
-
     // 3. Intento de inicio de sesión con Supabase Auth
     try {
       const { data, error } = await supabase.auth.signInWithPassword({ email, password })
@@ -402,9 +346,7 @@ export function useAuth() {
       // Login exitoso: restablecer contador de fallos
       await registrarIntentoLogin({ correo: email, exitoso: true })
 
-      user.value = data.user
-      localStorage.setItem('sensor_user', JSON.stringify(data.user))
-      await cargarPerfilDesdeBD(data.user.id)
+      if (!await validarYAplicarSesion(data.session)) throw new Error('No se pudo validar la sesión institucional.')
       return { success: true, data }
     } catch (err) {
       // Login fallido: registrar intento y evaluar bloqueo
@@ -527,12 +469,8 @@ export function useAuth() {
         success: true, 
         message: 'Se han cerrado todas las otras sesiones activas de tu cuenta. Esta sesión sigue abierta.' 
       }
-    } catch (_) {
-      // Simulación local exitosa si no hay backend activo
-      return { 
-        success: true, 
-        message: 'Se han cerrado todas las otras sesiones activas de tu cuenta. Esta sesión sigue abierta.' 
-      }
+    } catch (error) {
+      return { success: false, error: error.message || 'No se pudieron cerrar las otras sesiones.' }
     }
   }
 

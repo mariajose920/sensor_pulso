@@ -13,7 +13,7 @@
         </div>
         
         <button 
-          v-if="isProfesor"
+          v-if="isAdmin || isProfesor"
           @click="abrirModalCrearAula"
           class="btn btn-primary"
           :disabled="!tienePermisoProfesor('crear_aulas')"
@@ -37,12 +37,12 @@
         {{ feedbackMensaje }}
       </div>
 
-      <div v-if="isProfesor && !tienePermisoProfesor('crear_aulas')" class="alert alert-warning">
+      <div v-if="!isAdmin && isProfesor && !tienePermisoProfesor('crear_aulas')" class="alert alert-warning">
         <IconoUi name="alert" /> Aún no tienes habilitado el permiso para crear aulas. Solicita al administrador que te active este permiso en el panel.
       </div>
 
       <!-- VISTA PROFESOR / ADMIN -->
-      <div v-if="isProfesor" class="section-block">
+      <div v-if="isAdmin || isProfesor" class="section-block">
         <h2 class="section-title">Aulas que Administras</h2>
         
         <div v-if="cargando" class="loading-state">
@@ -393,7 +393,12 @@
           Curso: <strong>{{ cursoSeleccionado?.nombre }}</strong> (Aula: {{ aulaSeleccionada?.nombre }})
         </p>
 
-        <div v-if="estudiantesAula.length === 0" class="empty-state" style="padding: 1.5rem;">
+        <div v-if="cargandoAlumnosCurso" class="empty-state" role="status">Cargando estudiantes...</div>
+        <div v-else-if="errorAlumnosCurso" class="alert alert-error" role="alert">
+          No se pudieron cargar los estudiantes: {{ errorAlumnosCurso }}
+          <button type="button" class="btn btn-secondary" @click="abrirModalEstudiantes(aulaSeleccionada, cursoSeleccionado)">Reintentar</button>
+        </div>
+        <div v-else-if="estudiantesAula.length === 0" class="empty-state" style="padding: 1.5rem;">
           No hay estudiantes inscritos en esta aula todavía.
         </div>
 
@@ -410,7 +415,7 @@
 
         <div class="modal-actions">
           <button type="button" @click="modalEstudiantesAbierto = false" class="btn btn-secondary">Cancelar</button>
-          <button type="button" @click="guardarAsignacionEstudiantes" class="btn btn-primary" :disabled="guardando">
+          <button type="button" @click="guardarAsignacionEstudiantes" class="btn btn-primary" :disabled="guardando || cargandoAlumnosCurso || !!errorAlumnosCurso">
             Guardar Asignación
           </button>
         </div>
@@ -500,6 +505,8 @@ const nombreCursoInput = ref('')
 const modalEstudiantesAbierto = ref(false)
 const estudiantesAula = ref([])
 const estudiantesSeleccionados = ref([])
+const cargandoAlumnosCurso = ref(false)
+const errorAlumnosCurso = ref('')
 
 const cargarDatos = async () => {
   cargando.value = true
@@ -513,11 +520,15 @@ const cargarDatos = async () => {
 
   if (res.success) {
     listaAulas.value = res.data
-    if (isProfesor.value) {
+    if (isAdmin.value || isProfesor.value) {
       for (const aula of res.data) {
         await cargarCursosDeAula(aula.id)
       }
     }
+  } else {
+    listaAulas.value = []
+    feedbackExito.value = false
+    feedbackMensaje.value = res.error
   }
 }
 
@@ -525,6 +536,10 @@ const cargarCursosDeAula = async (aulaId) => {
   const res = await obtenerCursosAula(aulaId)
   if (res.success) {
     cursosPorAula.value[aulaId] = res.data
+  } else {
+    cursosPorAula.value[aulaId] = []
+    feedbackExito.value = false
+    feedbackMensaje.value = res.error
   }
 }
 
@@ -807,14 +822,22 @@ const abrirModalEstudiantes = async (aula, curso) => {
   cursoSeleccionado.value = curso
   modalEstudiantesAbierto.value = true
   estudiantesSeleccionados.value = [...(curso.estudiantes_ids || [])]
+  estudiantesAula.value = []
+  errorAlumnosCurso.value = ''
+  cargandoAlumnosCurso.value = true
 
   const res = await obtenerEstudiantesAula(aula.id)
+  if (cursoSeleccionado.value?.id !== curso.id || !modalEstudiantesAbierto.value) return
+  cargandoAlumnosCurso.value = false
   if (res.success) {
     estudiantesAula.value = res.data
+  } else {
+    errorAlumnosCurso.value = res.error
   }
 }
 
 const guardarAsignacionEstudiantes = async () => {
+  if (guardando.value || cargandoAlumnosCurso.value || errorAlumnosCurso.value) return
   guardando.value = true
   const res = await actualizarEstudiantesCurso({
     cursoId: cursoSeleccionado.value.id,
@@ -843,13 +866,13 @@ const copiarCodigo = (codigo) => {
 
 onMounted(async () => {
   const codigoEnlace = String(route.query.unirse || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
-  if (codigoEnlace && !isProfesor.value) {
+  if (codigoEnlace && !isProfesor.value && !isAdmin.value) {
     codigoDeInvitacion.value = codigoEnlace
     codigoIngreso.value = codigoEnlace
   }
   await cargarDatos()
   // Llegó desde "Crear aula" de la evaluación: abre directo el formulario del aula
-  if (route.query.crear === '1' && isProfesor.value && tienePermisoProfesor('crear_aulas')) {
+  if (route.query.crear === '1' && (isAdmin.value || isProfesor.value) && tienePermisoProfesor('crear_aulas')) {
     abrirModalCrearAula()
   }
 })

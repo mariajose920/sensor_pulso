@@ -105,7 +105,7 @@
       </div>
 
       <!-- ACCESO RÁPIDO CON CUENTAS PREDEFINIDAS PARA PRUEBAS (Admin y Profesor) -->
-      <div class="dev-demo-box mt-3 mb-3">
+      <div v-if="esDesarrollo" class="dev-demo-box mt-3 mb-3">
         <button
           type="button"
           @click="mostrarDemo = !mostrarDemo"
@@ -176,6 +176,7 @@ const { loginWithGoogle, loginGoogleDemo, register, loading, isAuthenticated, au
 const aceptaPolitica = ref(true)
 const errorMessage = ref('')
 const successMessage = ref('')
+const esDesarrollo = import.meta.env.DEV
 const mostrarDemo = ref(false)
 
 // Aviso para quien intenta entrar a secciones protegidas sin sesión

@@ -20,7 +20,7 @@ import MisDatosView from '../views/MisDatosView.vue'
 import SeguridadAdminView from '../views/SeguridadAdminView.vue'
 import EvaluacionesView from '../views/EvaluacionesView.vue'
 import EvolucionView from '../views/EvolucionView.vue'
-import { useAuth } from '../composables/useAuth'
+import { useAuth, authReady } from '../composables/useAuth'
 import { ROLES } from '../utils/roles'
 import { motivoDeRuta } from '../utils/accesoSinSesion'
 import { consultarEstadoMfa } from '../services/mfaService.js'
@@ -209,19 +209,7 @@ const router = createRouter({
 router.beforeEach(async (to, _from, next) => {
   const { isAuthenticated, isAdmin, isProfesor, currentUserRole, loading } = useAuth()
 
-  // Esperar a que se resuelva la sesión inicial (con límite de seguridad de 1s para evitar pantalla blanca)
-  if (loading.value) {
-    await new Promise(resolve => {
-      let intentos = 0
-      const interval = setInterval(() => {
-        intentos++
-        if (!loading.value || intentos >= 20) {
-          clearInterval(interval)
-          resolve()
-        }
-      }, 50)
-    })
-  }
+  await authReady
 
   // Si la ruta requiere autenticación (Medición muestra su propio bloqueo institucional dentro de la vista)
   if (to.meta.requiresAuth && !isAuthenticated.value && to.name !== 'Medicion') {

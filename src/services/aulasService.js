@@ -7,6 +7,21 @@ import { MAX_INVITACIONES_POR_ENVIO } from '../utils/correosInvitacion.js'
 
 const ALFABETO_CODIGO = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 
+// Los UUID pertenecen a Supabase; nunca deben caer al modo de ejemplos locales.
+const esIdRemoto = (id) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id || '')
+const falloPersistencia = (error) => ({ success: false, error: error?.message || 'No se pudo completar la operación en el servidor. Intenta nuevamente.' })
+
+async function guardarFila(consulta) {
+  try {
+    const { data, error } = await consulta.select().maybeSingle()
+    if (error) return falloPersistencia(error)
+    if (!data) return { success: false, error: 'El registro no existe o no tienes permiso para modificarlo.' }
+    return { success: true, data }
+  } catch (error) {
+    return falloPersistencia(error)
+  }
+}
+
 export function generarCodigoAula() {
   let codigo = ''
   for (let i = 0; i < 8; i++) {
@@ -192,24 +207,25 @@ export async function obtenerAulaPorId(aulaId, { usuarioId, esAdmin } = {}) {
 
   let aula = null
 
-  // 1. Intentar buscar en Supabase
-  try {
+  // Para aulas reales, la base de datos es la fuente de verdad.
+  if (esIdRemoto(aulaId)) try {
     const { data, error } = await supabase
       .from('aulas')
       .select('*, perfiles:profesor_id(nombre, correo)')
       .eq('id', aulaId)
       .maybeSingle()
 
-    if (!error && data) {
+    if (error) return falloPersistencia(error)
+    if (data) {
       aula = {
         ...data,
         profesor_nombre: data.perfiles?.nombre || 'Docente'
       }
     }
-  } catch (_) {}
+  } catch (error) { return falloPersistencia(error) }
 
-  // 2. Si no está en Supabase, buscar en almacenamiento local
-  if (!aula) {
+  // Los ejemplos con identificadores locales se mantienen separados de Supabase.
+  if (!esIdRemoto(aulaId)) {
     aula = aulasLocales.find(a => a.id === aulaId)
   }
 
@@ -236,6 +252,7 @@ export async function obtenerAulaPorId(aulaId, { usuarioId, esAdmin } = {}) {
  * RF103 / RF104: Obtener evaluaciones asociadas al aula con sus asignaciones reales
  */
 export async function obtenerEvaluacionesAula(aulaId) {
+  try {
   if (!aulaId) return { success: true, data: [] }
 
   // Ordena el estado de las evaluaciones en vivo con inicio programado cuya hora ya llegó
@@ -253,25 +270,27 @@ export async function obtenerEvaluacionesAula(aulaId) {
 
   return {
     success: true,
-    data: data.map(evaluacion => ({
+    data: (data || []).map(evaluacion => ({
       ...evaluacion,
       activa: ['programada', 'en_curso'].includes(evaluacion.estado),
       creada_en: evaluacion.creado_en
     }))
   }
+
+  } catch (error) { return { ...falloPersistencia(error), data: [] } }
 }
 
 export async function obtenerAulas({ usuarioId, usuarioCorreo, esAdmin, esProfesor }) {
-  try {
+  if (!usuarioId) return { success: false, data: [], error: 'Debes iniciar sesión para consultar tus aulas.' }
+  if (esIdRemoto(usuarioId)) try {
     let query = supabase.from('aulas').select('*').order('creado_en', { ascending: false })
     if (!esAdmin && esProfesor) {
       query = query.eq('profesor_id', usuarioId)
     }
     const { data, error } = await query
-    if (!error && data && data.length > 0) {
-      return { success: true, data }
-    }
-  } catch (_) {}
+    if (error) return { ...falloPersistencia(error), data: [] }
+    return { success: true, data: data || [] }
+  } catch (error) { return { ...falloPersistencia(error), data: [] } }
 
   if (esAdmin) {
     return { success: true, data: [...aulasLocales] }
@@ -292,6 +311,7 @@ export async function obtenerAulas({ usuarioId, usuarioCorreo, esAdmin, esProfes
  * Crear aula
  */
 export async function crearAula({ nombre, descripcion, profesorId, profesorNombre, tienePermiso }) {
+  if (!profesorId) return { success: false, error: 'Debes iniciar sesión para crear un aula.' }
   if (!tienePermiso) {
     return { success: false, error: 'Permiso denegado: No cuentas con autorización para crear aulas virtuales.' }
   }
@@ -318,15 +338,14 @@ export async function crearAula({ nombre, descripcion, profesorId, profesorNombr
     creado_en: new Date().toISOString()
   }
 
-  try {
-    const { data, error } = await supabase.from('aulas').insert({
+  if (esIdRemoto(profesorId)) {
+    return guardarFila(supabase.from('aulas').insert({
       profesor_id: profesorId,
       nombre: nuevaAula.nombre,
       descripcion: nuevaAula.descripcion,
       codigo: nuevaAula.codigo
-    }).select()
-    if (!error && data) nuevaAula.id = data[0].id
-  } catch (_) {}
+    }))
+  }
 
   aulasLocales.unshift(nuevaAula)
   guardarEnStorage(STORAGE_AULAS, aulasLocales)
@@ -350,8 +369,8 @@ export async function unirseAulaPorCodigo({ codigo, usuarioId, usuarioNombre, us
 
   const codigoNormalizado = codigo.trim().toUpperCase()
 
-  // 1. Priorizar búsqueda en las aulas locales activas del navegador
-  const aula = aulasLocales.find(a => a.codigo === codigoNormalizado)
+  // Una cuenta real siempre valida su inscripción en el servidor.
+  const aula = !esIdRemoto(usuarioId) && aulasLocales.find(a => !esIdRemoto(a.id) && a.codigo === codigoNormalizado)
 
   if (aula) {
     // Criterio de aceptación: Un código desactivado deja de servir
@@ -392,11 +411,6 @@ export async function unirseAulaPorCodigo({ codigo, usuarioId, usuarioNombre, us
     aulaEstudiantesLocales.push(nuevoEstudiante)
     guardarEnStorage(STORAGE_AULA_ESTUDIANTES, aulaEstudiantesLocales)
 
-    // Sincronizar en BD si es posible
-    try {
-      await supabase.rpc('unirse_a_aula', { p_codigo: codigoNormalizado })
-    } catch (_) {}
-
     return { 
       success: true, 
       message: `¡Te has incorporado exitosamente a "${aula.nombre}"!`, 
@@ -407,10 +421,11 @@ export async function unirseAulaPorCodigo({ codigo, usuarioId, usuarioNombre, us
   // 2. Si no estaba en memoria local, intentar con Supabase RPC
   try {
     const { data, error } = await supabase.rpc('unirse_a_aula', { p_codigo: codigoNormalizado })
+    if (error) return falloPersistencia(error)
     if (!error && data) {
       return { success: true, message: '¡Te has unido exitosamente al aula!' }
     }
-  } catch (_) {}
+  } catch (error) { return falloPersistencia(error) }
 
   return { 
     success: false, 
@@ -422,16 +437,20 @@ export async function unirseAulaPorCodigo({ codigo, usuarioId, usuarioNombre, us
  * RF100: El profesor activa o desactiva el código de acceso del aula
  */
 export async function alternarEstadoCodigoAula({ aulaId, profesorId, esAdmin }) {
-  const aula = aulasLocales.find(a => a.id === aulaId)
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  const aula = resultado.data
   if (!aula) return { success: false, error: 'Aula no encontrada.' }
   if (!esAdmin && aula.profesor_id !== profesorId) {
     return { success: false, error: 'No tienes autorización sobre esta aula.' }
   }
 
-  const nuevoEstado = !aula.codigo_activo
-  try {
-    await supabase.from('aulas').update({ codigo_activo: nuevoEstado }).eq('id', aulaId)
-  } catch (_) {}
+  let nuevoEstado = !aula.codigo_activo
+  if (esIdRemoto(aulaId)) {
+    const guardado = await guardarFila(supabase.from('aulas').update({ codigo_activo: nuevoEstado }).eq('id', aulaId))
+    if (!guardado.success) return guardado
+    nuevoEstado = guardado.data.codigo_activo
+  }
 
   aula.codigo_activo = nuevoEstado
   guardarEnStorage(STORAGE_AULAS, aulasLocales)
@@ -447,25 +466,26 @@ export async function alternarEstadoCodigoAula({ aulaId, profesorId, esAdmin }) 
  * RF100: El profesor regenera el código del aula (el código anterior deja de servir inmediatamente)
  */
 export async function regenerarCodigoAulaDocente({ aulaId, profesorId, esAdmin }) {
-  const aula = aulasLocales.find(a => a.id === aulaId)
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  const aula = resultado.data
   if (!aula) return { success: false, error: 'Aula no encontrada.' }
   if (!esAdmin && aula.profesor_id !== profesorId) {
     return { success: false, error: 'No tienes autorización sobre esta aula.' }
   }
 
-  let nuevoCodigo = generarCodigoAula()
-  let intentos = 0
-  while (aulasLocales.some(a => a.codigo === nuevoCodigo) && intentos < 10) {
-    nuevoCodigo = generarCodigoAula()
-    intentos++
-  }
-
-  try {
-    await supabase.rpc('regenerar_codigo_aula', { p_aula: aulaId })
-  } catch (_) {
+  let nuevoCodigo
+  if (esIdRemoto(aulaId)) {
     try {
-      await supabase.from('aulas').update({ codigo: nuevoCodigo, codigo_activo: true }).eq('id', aulaId)
-    } catch (_) {}
+      const { data, error } = await supabase.rpc('regenerar_codigo_aula', { p_aula: aulaId })
+      if (error) return falloPersistencia(error)
+      if (typeof data !== 'string' || !data.trim()) {
+        return { success: false, error: 'El servidor no devolvió el nuevo código. Recarga el aula antes de compartirlo.' }
+      }
+      nuevoCodigo = data
+    } catch (error) { return falloPersistencia(error) }
+  } else {
+    do { nuevoCodigo = generarCodigoAula() } while (aulasLocales.some(a => a.codigo === nuevoCodigo))
   }
 
   aula.codigo = nuevoCodigo
@@ -483,7 +503,9 @@ export async function regenerarCodigoAulaDocente({ aulaId, profesorId, esAdmin }
  * RF100: Enviar invitación con el código al correo del estudiante (@alu.unach.cl)
  */
 export async function enviarInvitacionCorreo({ aulaId, correoEstudiante, profesorId, profesorNombre, esAdmin }) {
-  const aula = aulasLocales.find(a => a.id === aulaId)
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  const aula = resultado.data
   if (!aula) return { success: false, error: 'Aula no encontrada.' }
   if (!esAdmin && aula.profesor_id !== profesorId) {
     return { success: false, error: 'No tienes permiso para gestionar invitaciones en esta aula.' }
@@ -565,20 +587,11 @@ export async function enviarInvitacionCorreo({ aulaId, correoEstudiante, profeso
  */
 export async function obtenerInvitacionesAula(aulaId) {
   if (!aulaId) return { success: true, data: [] }
+  if (!esIdRemoto(aulaId)) return { success: true, data: invitacionesLocales.filter(inv => inv.aula_id === aulaId) }
   try {
-    const { data, error } = await supabase
-      .from('invitaciones_aula')
-      .select('*')
-      .eq('aula_id', aulaId)
-      .order('enviada_en', { ascending: false })
-
-    if (!error && data && data.length > 0) {
-      return { success: true, data }
-    }
-  } catch (_) {}
-
-  const filtradas = invitacionesLocales.filter(inv => inv.aula_id === aulaId)
-  return { success: true, data: filtradas }
+    const { data, error } = await supabase.from('invitaciones_aula').select('*').eq('aula_id', aulaId).order('enviada_en', { ascending: false })
+    return error ? { ...falloPersistencia(error), data: [] } : { success: true, data: data || [] }
+  } catch (error) { return { ...falloPersistencia(error), data: [] } }
 }
 
 // ==========================================
@@ -586,24 +599,23 @@ export async function obtenerInvitacionesAula(aulaId) {
 // ==========================================
 
 export async function obtenerCursosAula(aulaId) {
-  try {
+  if (esIdRemoto(aulaId)) try {
     const { data, error } = await supabase
       .from('cursos')
       .select('*, curso_estudiantes(usuario_id)')
       .eq('aula_id', aulaId)
       .order('creado_en', { ascending: true })
 
-    if (!error && data) {
-      return { 
-        success: true, 
-        data: data.map(c => ({
-          ...c,
-          cantidad_estudiantes: c.curso_estudiantes?.length || 0,
-          estudiantes_ids: (c.curso_estudiantes || []).map(e => e.usuario_id)
-        }))
-      }
+    if (error) return { ...falloPersistencia(error), data: [] }
+    return {
+      success: true,
+      data: (data || []).map(c => ({
+        ...c,
+        cantidad_estudiantes: c.curso_estudiantes?.length || 0,
+        estudiantes_ids: (c.curso_estudiantes || []).map(e => e.usuario_id)
+      }))
     }
-  } catch (_) {}
+  } catch (error) { return { ...falloPersistencia(error), data: [] } }
 
   const cursos = cursosLocales.filter(c => c.aula_id === aulaId).map(c => {
     const asignados = cursoEstudiantesLocales.filter(ce => ce.curso_id === c.id)
@@ -617,24 +629,24 @@ export async function obtenerCursosAula(aulaId) {
 }
 
 export async function obtenerEstudiantesAula(aulaId) {
-  try {
+  if (esIdRemoto(aulaId)) try {
     const { data, error } = await supabase
       .from('aula_estudiantes')
-      .select('usuario_id, estado, perfiles(id, nombre, correo)')
+      // Hay dos relaciones con perfiles: usuario_id (alumno) y retirado_por.
+      .select('usuario_id, estado, perfiles:perfiles!aula_estudiantes_usuario_id_fkey(id, nombre, correo)')
       .eq('aula_id', aulaId)
       .eq('estado', 'activo')
 
-    if (!error && data) {
-      return {
-        success: true,
-        data: data.map(d => ({
-          usuario_id: d.usuario_id,
-          nombre: d.perfiles?.nombre || 'Estudiante',
-          correo: d.perfiles?.correo || ''
-        }))
-      }
+    if (error) return { ...falloPersistencia(error), data: [] }
+    return {
+      success: true,
+      data: (data || []).map(d => ({
+        usuario_id: d.usuario_id,
+        nombre: d.perfiles?.nombre || 'Estudiante',
+        correo: d.perfiles?.correo || ''
+      }))
     }
-  } catch (_) {}
+  } catch (error) { return { ...falloPersistencia(error), data: [] } }
 
   return { 
     success: true, 
@@ -645,12 +657,17 @@ export async function obtenerEstudiantesAula(aulaId) {
 export async function crearCurso({ aulaId, nombre, profesorId, esAdmin }) {
   if (!nombre || !nombre.trim()) return { success: false, error: 'El nombre del curso es obligatorio.' }
 
-  const aula = aulasLocales.find(a => a.id === aulaId)
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  const aula = resultado.data
   if (aula && !esAdmin && aula.profesor_id !== profesorId) {
     return { success: false, error: 'No tienes autorización para gestionar cursos en esta aula.' }
   }
 
   const nombreLimpio = escaparHtml(sanitizarContenidoUsuario(nombre.trim(), 100))
+  if (esIdRemoto(aulaId)) {
+    return guardarFila(supabase.from('cursos').insert({ aula_id: aulaId, nombre: nombreLimpio }))
+  }
   if (cursosLocales.some(c => c.aula_id === aulaId && c.nombre.toLowerCase() === nombreLimpio.toLowerCase())) {
     return { success: false, error: 'Ya existe un curso con este nombre dentro del aula.' }
   }
@@ -664,11 +681,6 @@ export async function crearCurso({ aulaId, nombre, profesorId, esAdmin }) {
     estudiantes_ids: []
   }
 
-  try {
-    const { data, error } = await supabase.from('cursos').insert({ aula_id: aulaId, nombre: nombreLimpio }).select()
-    if (!error && data) nuevoCurso.id = data[0].id
-  } catch (_) {}
-
   cursosLocales.push(nuevoCurso)
   guardarEnStorage(STORAGE_CURSOS, cursosLocales)
   return { success: true, data: nuevoCurso }
@@ -676,17 +688,20 @@ export async function crearCurso({ aulaId, nombre, profesorId, esAdmin }) {
 
 export async function renombrarCurso({ cursoId, nuevoNombre, aulaId, profesorId, esAdmin }) {
   if (!nuevoNombre || !nuevoNombre.trim()) return { success: false, error: 'El nombre no puede estar vacío.' }
-  const aula = aulasLocales.find(a => a.id === aulaId)
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  const aula = resultado.data
   if (aula && !esAdmin && aula.profesor_id !== profesorId) {
     return { success: false, error: 'No tienes permiso para modificar este curso.' }
   }
 
   const nombreLimpio = escaparHtml(sanitizarContenidoUsuario(nuevoNombre.trim(), 100))
-  try {
-    await supabase.from('cursos').update({ nombre: nombreLimpio }).eq('id', cursoId)
-  } catch (_) {}
+  if (esIdRemoto(aulaId)) {
+    return guardarFila(supabase.from('cursos').update({ nombre: nombreLimpio }).eq('id', cursoId).eq('aula_id', aulaId))
+  }
 
-  const curso = cursosLocales.find(c => c.id === cursoId)
+  const curso = cursosLocales.find(c => c.id === cursoId && c.aula_id === aulaId)
+  if (!curso) return { success: false, error: 'Curso no encontrado en esta aula.' }
   if (curso) {
     curso.nombre = nombreLimpio
     guardarEnStorage(STORAGE_CURSOS, cursosLocales)
@@ -695,15 +710,19 @@ export async function renombrarCurso({ cursoId, nuevoNombre, aulaId, profesorId,
 }
 
 export async function eliminarCurso({ cursoId, aulaId, profesorId, esAdmin }) {
-  const aula = aulasLocales.find(a => a.id === aulaId)
-  if (!aula) return { success: true }
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  const aula = resultado.data
   if (!esAdmin && aula.profesor_id !== profesorId) {
     return { success: false, error: 'No tienes permiso para eliminar este curso.' }
   }
 
-  try {
-    await supabase.from('cursos').delete().eq('id', cursoId)
-  } catch (_) {}
+  if (esIdRemoto(aulaId)) {
+    const eliminado = await guardarFila(supabase.from('cursos').delete().eq('id', cursoId).eq('aula_id', aulaId))
+    if (!eliminado.success) return eliminado
+  } else if (!cursosLocales.some(c => c.id === cursoId && c.aula_id === aulaId)) {
+    return { success: false, error: 'Curso no encontrado en esta aula.' }
+  }
 
   cursoEstudiantesLocales = cursoEstudiantesLocales.filter(ce => ce.curso_id !== cursoId)
   cursosLocales = cursosLocales.filter(c => c.id !== cursoId)
@@ -714,12 +733,39 @@ export async function eliminarCurso({ cursoId, aulaId, profesorId, esAdmin }) {
 }
 
 export async function actualizarEstudiantesCurso({ cursoId, aulaId, estudiantesIds }) {
-  try {
-    await supabase.from('curso_estudiantes').delete().eq('curso_id', cursoId)
-    if (estudiantesIds.length > 0) {
-      await supabase.from('curso_estudiantes').insert(estudiantesIds.map(uid => ({ curso_id: cursoId, aula_id: aulaId, usuario_id: uid })))
-    }
-  } catch (_) {}
+  if (!Array.isArray(estudiantesIds)) return { success: false, error: 'La lista de estudiantes no es válida.' }
+  estudiantesIds = [...new Set(estudiantesIds)]
+  if (esIdRemoto(aulaId)) {
+    try {
+      const curso = await supabase.from('cursos').select('id').eq('id', cursoId).eq('aula_id', aulaId).maybeSingle()
+      if (curso.error) return falloPersistencia(curso.error)
+      if (!curso.data) return { success: false, error: 'Curso no encontrado en esta aula.' }
+      const actuales = await supabase.from('curso_estudiantes').select('usuario_id').eq('curso_id', cursoId).eq('aula_id', aulaId)
+      if (actuales.error) return falloPersistencia(actuales.error)
+      const idsActuales = (actuales.data || []).map(e => e.usuario_id)
+      const agregar = estudiantesIds.filter(id => !idsActuales.includes(id))
+      const quitar = idsActuales.filter(id => !estudiantesIds.includes(id))
+      // No borrar las asignaciones existentes si falla el ingreso de las nuevas.
+      if (agregar.length) {
+        const { error } = await supabase.from('curso_estudiantes').insert(agregar.map(usuario_id => ({ curso_id: cursoId, aula_id: aulaId, usuario_id })))
+        if (error) return falloPersistencia(error)
+      }
+      if (quitar.length) {
+        const { error } = await supabase.from('curso_estudiantes').delete().eq('curso_id', cursoId).eq('aula_id', aulaId).in('usuario_id', quitar)
+        if (error) return { success: false, error: 'No se completó la asignación. Recarga el curso para revisar los cambios guardados. ' + error.message }
+      }
+      const verificacion = await supabase.from('curso_estudiantes').select('usuario_id').eq('curso_id', cursoId).eq('aula_id', aulaId)
+      if (verificacion.error) return falloPersistencia(verificacion.error)
+      const guardados = (verificacion.data || []).map(e => e.usuario_id)
+      if (guardados.length !== estudiantesIds.length || estudiantesIds.some(id => !guardados.includes(id))) {
+        return { success: false, error: 'No se guardaron todas las asignaciones. Recarga el curso y revisa tus permisos.' }
+      }
+      return { success: true }
+    } catch (error) { return falloPersistencia(error) }
+  }
+  if (!cursosLocales.some(c => c.id === cursoId && c.aula_id === aulaId)) {
+    return { success: false, error: 'Curso no encontrado en esta aula.' }
+  }
 
   cursoEstudiantesLocales = cursoEstudiantesLocales.filter(ce => ce.curso_id !== cursoId)
   estudiantesIds.forEach(uid => {
@@ -739,33 +785,17 @@ export async function retirarEstudiantesAula({ aulaId, estudiantesIds, profesorI
     return { success: false, error: 'No se seleccionaron estudiantes para retirar.' }
   }
 
-  // 1. Llamar a la función RPC retirar_estudiantes en Supabase (si está disponible)
-  try {
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return resultado
+  if (esIdRemoto(aulaId)) try {
     const { data, error } = await supabase.rpc('retirar_estudiantes', {
       p_aula: aulaId,
       p_usuarios: estudiantesIds
     })
-    if (error) throw error
-  } catch (err) {
-    console.warn('Aviso: RPC retirar_estudiantes ejecutando en modo local:', err.message)
-    try {
-      await supabase
-        .from('aula_estudiantes')
-        .update({
-          estado: 'retirado',
-          retirado_en: new Date().toISOString(),
-          retirado_por: profesorId
-        })
-        .eq('aula_id', aulaId)
-        .in('usuario_id', estudiantesIds)
-
-      await supabase
-        .from('curso_estudiantes')
-        .delete()
-        .eq('aula_id', aulaId)
-        .in('usuario_id', estudiantesIds)
-    } catch (_) {}
-  }
+    if (error) return falloPersistencia(error)
+    if (!Number.isInteger(data) || data < 0) return { success: false, error: 'El servidor no confirmó el retiro de estudiantes.' }
+    return { success: true, count: data, message: `Se retiró a ${data} estudiante(s) del aula.` }
+  } catch (error) { return falloPersistencia(error) }
 
   // 2. Actualizar almacenamiento local para pruebas inmediatas y modo offline
   aulaEstudiantesLocales = aulaEstudiantesLocales.map(e => {
@@ -831,6 +861,7 @@ export async function obtenerIntentosEvaluacionAula(aulaId, evaluacionId) {
 
   // 1. Obtener los estudiantes actualmente activos en el aula (RF102/RF117)
   const resEstudiantes = await obtenerEstudiantesAula(aulaId)
+  if (!resEstudiantes.success) return resEstudiantes
   const estudiantesActivos = resEstudiantes.data || []
   const idsActivos = new Set(estudiantesActivos.map(e => e.usuario_id))
 
@@ -908,6 +939,7 @@ export async function obtenerEstadisticasEvaluacionAula(aulaId, evaluacionId) {
   const intentos = resIntentos.data || []
 
   const resEst = await obtenerEstudiantesAula(aulaId)
+  if (!resEst.success) return resEst
   const totalEstudiantes = (resEst.data || []).length
   const totalEvaluados = intentos.length
 
@@ -989,8 +1021,9 @@ export async function enviarInvitacionesVarias({
     return { success: false, error: `Puedes invitar hasta ${MAX_INVITACIONES_POR_ENVIO} estudiantes por envío.`, enviados: [], fallidos: [] }
   }
 
-  const aula = aulasLocales.find((a) => a.id === aulaId)
-  if (!aula) return sinEnvio('Aula no encontrada.')
+  const resultado = await obtenerAulaPorId(aulaId, { usuarioId: profesorId, esAdmin })
+  if (!resultado.success) return sinEnvio(resultado.error)
+  const aula = resultado.data
   if (!esAdmin && aula.profesor_id !== profesorId) {
     return sinEnvio('No tienes permiso para gestionar invitaciones en esta aula.')
   }
